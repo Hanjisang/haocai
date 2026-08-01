@@ -663,6 +663,7 @@ class InventoryService:
                 {where} GROUP BY st.id ORDER BY st.id DESC""", params).fetchall()
 
     def stocktake_lines(self, stocktake_id: int) -> list[sqlite3.Row]:
+        """完整返回盘点单的全部明细，不分页、不设置100条上限。"""
         with self.db.connect() as conn:
             return conn.execute("""SELECT line.*,i.code item_code,i.name item_name,i.specification,i.unit,
                 b.batch_no,b.expiry_date,l.name location_name

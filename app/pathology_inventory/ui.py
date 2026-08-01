@@ -797,28 +797,6 @@ class InventoryApp(tk.Tk):
                 return
             self._show_export_success(output)
 
-        def run_all():
-            try:
-                manager = manager_map[manager_entry.get()]["name"]
-                outputs = exporter.export_all(month_entry.get(), manager)
-            except (BusinessError, OSError, ValueError) as exc:
-                messagebox.showerror("导出失败", str(exc), parent=self)
-                return
-            choice = messagebox.askyesno("月度归档四表已生成",
-                f"已生成二级台账、领用登记表、月度盘点表、盘盈盘亏处理表，共 {len(outputs)} 份。\n\n是否打开归档目录？",
-                parent=self)
-            if choice:
-                os.startfile(outputs[0].parent)
-
-        toolbar = tk.Frame(panel, bg="#EDF6F4", highlightthickness=1, highlightbackground="#BBD8D1")
-        toolbar.pack(fill="x", padx=28, pady=(0, 14))
-        archive_text = tk.Frame(toolbar, bg="#EDF6F4"); archive_text.pack(side="left", fill="x", expand=True, padx=16, pady=12)
-        tk.Label(archive_text, text="月度归档四表", bg="#EDF6F4", fg=COLORS["text"],
-                 font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
-        tk.Label(archive_text, text="二级台账、领用登记表、月度盘点表、盘盈盘亏处理表",
-                 bg="#EDF6F4", fg=COLORS["muted"], font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=(3, 0))
-        self._primary_button(toolbar, "一键导出月度归档四表", run_all, side="right", padx=14, pady=12)
-
         report_list = tk.Frame(panel, bg="white", highlightthickness=1, highlightbackground=COLORS["line"])
         report_list.pack(fill="both", expand=True, padx=28, pady=(0, 24))
         list_header = tk.Frame(report_list, bg="#EAF0F5")

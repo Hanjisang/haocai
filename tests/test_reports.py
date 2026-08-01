@@ -56,6 +56,25 @@ class ReportExporterTests(unittest.TestCase):
         }
         self.assertTrue(expected.issubset({p.name for p in self.exporter.paths.templates.glob("*_template.xlsx")}))
 
+    def test_all_report_types_use_the_same_visual_theme(self):
+        outputs = [
+            self.exporter.export_inventory(), self.exporter.export_inbound_detail(),
+            self.exporter.export_issue_detail(), self.exporter.export_transactions(),
+            self.exporter.export_alerts(), self.exporter.export_ledger(self.month, "王管理员"),
+            self.exporter.export_issue(self.month, "王管理员"),
+            self.exporter.export_stocktake(self.month, "王管理员"),
+            self.exporter.export_discrepancy(self.month, "王管理员"),
+        ]
+        for output in outputs:
+            workbook = load_workbook(output, data_only=False)
+            primary = workbook.worksheets[0]
+            header_row = 1 if primary.cell(1, 2).value else (4 if primary.title == "耗材二级台账" else 3)
+            self.assertEqual(primary.cell(header_row, 1).fill.fgColor.rgb[-6:], "1B597F")
+            self.assertEqual(primary.cell(header_row, 1).font.color.rgb[-6:], "FFFFFF")
+            self.assertEqual(primary.cell(header_row, 1).font.name, "Microsoft YaHei UI")
+            self.assertFalse(primary.sheet_view.showGridLines)
+            self.assertEqual(primary.page_setup.orientation, "landscape")
+
     def test_ledger_export_uses_original_template_and_actual_balance(self):
         output = self.exporter.export_ledger(self.month, "王管理员")
         workbook = load_workbook(output, data_only=False)
@@ -163,6 +182,10 @@ class ReportExporterTests(unittest.TestCase):
         self.assertEqual(second.stem, "耗材基础资料（2）")
         self.assertEqual(first.read_bytes(), first_content)
         self.assertTrue(second.exists())
+        workbook = load_workbook(first)
+        header = workbook["耗材基础资料"]["A1"]
+        self.assertEqual(header.fill.fgColor.rgb[-6:], "1B597F")
+        self.assertEqual(header.font.name, "Microsoft YaHei UI")
 
     def test_context_workbench_statistics_match_business_records(self):
         inbound = self.service.inbound_statistics(self.month)

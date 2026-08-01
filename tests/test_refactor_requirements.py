@@ -4,6 +4,7 @@ import shutil
 import sys
 import unittest
 import uuid
+import inspect
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from pathology_inventory.database import Database
 from pathology_inventory.reports import ReportExporter
+from pathology_inventory.ui import InventoryApp
 from ui.widgets.document_widgets import filter_combobox_values
 from pathology_inventory.service import BusinessError, InventoryService
 
@@ -23,6 +25,11 @@ class RefactorRequirementTests(unittest.TestCase):
         self.assertEqual(filter_combobox_values(values, "载玻片"), [values[2]])
         self.assertEqual(filter_combobox_values(values, "HC 瓶"), values[:2])
         self.assertEqual(filter_combobox_values(values, ""), values)
+
+    def test_report_page_has_no_one_click_four_report_area(self):
+        source = inspect.getsource(InventoryApp._reports_page)
+        self.assertNotIn("一键导出月度归档四表", source)
+        self.assertNotIn("月度归档四表", source)
 
     def setUp(self):
         self.root = Path(__file__).resolve().parent / ".tmp" / uuid.uuid4().hex

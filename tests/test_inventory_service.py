@@ -78,6 +78,23 @@ class InventoryServiceTests(unittest.TestCase):
         )
         self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), 1)
 
+    def test_stocktake_loads_all_lines_beyond_one_hundred(self):
+        future = (date.today() + timedelta(days=365)).isoformat()
+        now = date.today().isoformat()
+        with self.db.transaction() as conn:
+            for index in range(125):
+                batch_id = conn.execute(
+                    "INSERT INTO inv_batch(item_id,batch_no,expiry_date,first_inbound_at) VALUES(?,?,?,?)",
+                    (self.item["id"], f"ST-MANY-{index:03d}", future, now),
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO inv_balance(batch_id,location_id,quantity_milli) VALUES(?,?,?)",
+                    (batch_id, self.location["id"], 1000),
+                )
+        stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), 125)
+        self.assertEqual(self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]["line_count"], 125)
+
     def test_inbound_reversal_creates_reverse_flow_and_preserves_original(self):
         document = self.inbound("REV-B01", 365, "10")
         reversal = self.service.reverse_inbound(document_no=document, reason="录入批号错误")

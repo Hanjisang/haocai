@@ -4,8 +4,12 @@ from copy import copy
 from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable, Sequence
+import unicodedata
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import MergedCell
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
 from .config import AppPaths
@@ -19,6 +23,13 @@ TEMPLATES = {
     "issue": "issue_register_template.xlsx",
     "stocktake": "stocktake_template.xlsx",
     "discrepancy": "discrepancy_template.xlsx",
+}
+
+REPORT_COLORS = {
+    "navy": "123A5A", "blue": "1B597F", "teal": "087565",
+    "light_teal": "E8F4F1", "light_blue": "EAF0F5", "line": "D7E2EA",
+    "text": "17324D", "muted": "52677A", "input": "FFF7D6",
+    "danger": "FDE8E7", "warning": "FFF0D5", "success": "E8F4EE",
 }
 
 
@@ -45,6 +56,114 @@ def _chunks(rows: Sequence, capacity: int) -> list[Sequence]:
     if not rows:
         return [rows]
     return [rows[index:index + capacity] for index in range(0, len(rows), capacity)]
+
+
+def _display_width(value: object) -> int:
+    text = "" if value is None else str(value)
+    return sum(2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in text)
+
+
+def _report_header_row(sheet: Worksheet) -> int:
+    for row in range(1, min(sheet.max_row, 8) + 1):
+        values = [sheet.cell(row, column).value for column in range(1, sheet.max_column + 1)]
+        nonempty = [str(value).strip() for value in values if value not in (None, "")]
+        if "序号" in nonempty or (row == 1 and len(nonempty) >= 3):
+            return row
+    return 1
+
+
+def _apply_report_style(workbook) -> None:
+    """Apply one restrained, printable visual system to every exported workbook."""
+    thin = Side(style="thin", color=REPORT_COLORS["line"])
+    data_border = Border(bottom=thin)
+    status_fills = {
+        "已过期": REPORT_COLORS["danger"], "低库存": REPORT_COLORS["warning"],
+        "30天内到期": REPORT_COLORS["warning"], "60天内到期": REPORT_COLORS["warning"],
+        "90天内到期": REPORT_COLORS["warning"], "正常": REPORT_COLORS["success"],
+        "盘盈": REPORT_COLORS["success"], "盘亏": REPORT_COLORS["danger"],
+    }
+    for sheet in workbook.worksheets:
+        header_row = _report_header_row(sheet)
+        is_support = sheet.title in {"下拉选项", "使用说明"}
+        sheet.sheet_view.showGridLines = False
+        sheet.freeze_panes = sheet.cell(header_row + 1, 1).coordinate
+        sheet.sheet_properties.pageSetUpPr.fitToPage = True
+        sheet.page_setup.orientation = "landscape"
+        sheet.page_setup.fitToWidth = 1
+        sheet.page_setup.fitToHeight = 0
+        sheet.oddFooter.center.text = "第 &[Page] 页 / 共 &[Pages] 页"
+        sheet.oddFooter.right.text = "病理科试剂耗材二级库管理系统"
+
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell, MergedCell):
+                    continue
+                font = copy(cell.font)
+                font.name = "Microsoft YaHei UI"
+                if not font.sz:
+                    font.sz = 10
+                font.color = font.color or REPORT_COLORS["text"]
+                cell.font = font
+                cell.alignment = copy(cell.alignment)
+                cell.alignment = Alignment(
+                    horizontal=cell.alignment.horizontal or "left",
+                    vertical="center", wrap_text=True,
+                )
+
+        if header_row > 1:
+            title = sheet.cell(1, 1)
+            title.font = Font(name="Microsoft YaHei UI", size=16, bold=True, color="FFFFFF")
+            title.fill = PatternFill("solid", fgColor=REPORT_COLORS["navy"])
+            title.alignment = Alignment(horizontal="center", vertical="center")
+            sheet.row_dimensions[1].height = 32
+            for cell in sheet[2]:
+                if isinstance(cell, MergedCell):
+                    continue
+                cell.fill = PatternFill("solid", fgColor=REPORT_COLORS["light_teal"])
+                cell.font = Font(name="Microsoft YaHei UI", size=10, bold=True, color=REPORT_COLORS["text"])
+            sheet.row_dimensions[2].height = 25
+
+        headers: dict[int, str] = {}
+        for cell in sheet[header_row]:
+            if isinstance(cell, MergedCell):
+                continue
+            headers[cell.column] = "" if cell.value is None else str(cell.value)
+            cell.fill = PatternFill("solid", fgColor=REPORT_COLORS["blue"])
+            cell.font = Font(name="Microsoft YaHei UI", size=10, bold=True, color="FFFFFF")
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            cell.border = Border(top=thin, bottom=thin)
+        sheet.row_dimensions[header_row].height = 28
+
+        for row in range(header_row + 1, sheet.max_row + 1):
+            sheet.row_dimensions[row].height = max(sheet.row_dimensions[row].height or 0, 22)
+            for column in range(1, sheet.max_column + 1):
+                cell = sheet.cell(row, column)
+                if isinstance(cell, MergedCell):
+                    continue
+                header = headers.get(column, "")
+                cell.border = data_border
+                if any(word in header for word in ("数量", "库存", "金额", "单价", "变动")):
+                    cell.alignment = Alignment(horizontal="right", vertical="center", wrap_text=True)
+                elif any(word in header for word in ("日期", "时间", "状态", "类型", "序号", "有效期")):
+                    cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                if any(word in header for word in ("实盘", "差异原因", "处理意见")) and cell.value in (None, ""):
+                    cell.fill = PatternFill("solid", fgColor=REPORT_COLORS["input"])
+                if str(cell.value) in status_fills:
+                    cell.fill = PatternFill("solid", fgColor=status_fills[str(cell.value)])
+
+        for column in range(1, sheet.max_column + 1):
+            letter = get_column_letter(column)
+            existing = sheet.column_dimensions[letter].width or 8
+            sample_width = max(
+                (_display_width(sheet.cell(row, column).value) for row in range(1, min(sheet.max_row, 250) + 1)),
+                default=8,
+            ) + 2
+            sheet.column_dimensions[letter].width = min(max(existing, sample_width, 10), 32)
+
+        if header_row == 1 and sheet.max_row > 1:
+            sheet.auto_filter.ref = f"A1:{get_column_letter(sheet.max_column)}{sheet.max_row}"
+        if not is_support:
+            sheet.print_area = f"A1:{get_column_letter(sheet.max_column)}{sheet.max_row}"
 
 
 class ReportExporter:
@@ -79,6 +198,7 @@ class ReportExporter:
 
     @staticmethod
     def _finish(workbook, destination: Path) -> Path:
+        _apply_report_style(workbook)
         workbook.properties.creator = "病理科试剂耗材二级库管理系统"
         workbook.properties.lastModifiedBy = "病理科试剂耗材二级库管理系统"
         workbook.properties.modified = datetime.now()
@@ -211,7 +331,10 @@ class ReportExporter:
                           row["operator"], row["document_type"]])
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = sheet.dimensions
-        for cell in sheet[1]: cell.font = copy(cell.font); cell.font = cell.font.copy(bold=True)
+        for cell in sheet[1]:
+            font = copy(cell.font)
+            font.bold = True
+            cell.font = font
         directory = output_dir or self.paths.exports
         return self._finish(workbook, directory / "库存流水.xlsx")
 
