@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.build/
+.build_new/
+.build_tools/
+data/
+release/
+backups/
+.spreadsheet_qa/
+.qa_*/
+scratch_spreadsheet/
+*.7z
+*.db
+*.db-shm
+*.db-wal
+exports/
+logs/
