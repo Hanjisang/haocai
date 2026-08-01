@@ -17,6 +17,15 @@ if (-not $Version) {
 }
 $Tag = "v$Version-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
 $ExeName = "病理科耗材管理_$Tag"
+$Release = Join-Path $Root 'release'
+$OldArtifacts = @(Get-ChildItem -LiteralPath $Release -File -ErrorAction SilentlyContinue)
+if ($OldArtifacts.Count -gt 0) {
+    $Archive = Join-Path $Root ("backups\releases\before-$Tag")
+    New-Item -ItemType Directory -Path $Archive -Force | Out-Null
+    foreach ($Artifact in $OldArtifacts) {
+        Move-Item -LiteralPath $Artifact.FullName -Destination $Archive
+    }
+}
 
 $env:PYTHONPATH = $PyInstaller
 & $Python -m PyInstaller `
@@ -26,7 +35,7 @@ $env:PYTHONPATH = $PyInstaller
     --windowed `
     --name $ExeName `
     --add-data "$(Join-Path $Root 'app\templates');templates" `
-    --distpath (Join-Path $Root 'release') `
+    --distpath $Release `
     --workpath (Join-Path $Root '.build') `
     --specpath (Join-Path $Root '.build') `
     (Join-Path $Root 'app\main.py')

@@ -16,10 +16,10 @@ from .reports import ReportExporter
 
 
 COLORS = {
-    "nav": "#123A5A", "nav_active": "#1B597F", "accent": "#13A389",
-    "accent_dark": "#0C806D", "bg": "#F4F7FA", "panel": "#FFFFFF",
-    "text": "#17324D", "muted": "#6D7F90", "line": "#DDE6ED",
-    "danger": "#D95050", "warning": "#E49326", "success": "#17845E",
+    "nav": "#123A5A", "nav_active": "#1B597F", "accent": "#087565",
+    "accent_dark": "#065C50", "bg": "#F4F7FA", "panel": "#FFFFFF",
+    "text": "#17324D", "muted": "#52677A", "line": "#D7E2EA",
+    "danger": "#B42318", "warning": "#8A5200", "success": "#126B4D",
 }
 
 
@@ -28,7 +28,7 @@ class InventoryApp(tk.Tk):
         super().__init__()
         self.service = service
         self.paths = paths
-        self.current_page = "工作台"
+        self.current_page = "首页"
         self.nav_buttons: dict[str, tk.Button] = {}
         self.title(title)
         self.geometry("1280x780")
@@ -36,16 +36,16 @@ class InventoryApp(tk.Tk):
         self.configure(bg=COLORS["bg"])
         self._configure_styles()
         self._build_shell()
-        self.show_page("工作台")
+        self.show_page("首页")
 
     def _configure_styles(self) -> None:
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure("Treeview", background="white", fieldbackground="white",
                         foreground=COLORS["text"], rowheight=34, borderwidth=0,
-                        font=("Microsoft YaHei UI", 9))
+                        font=("Microsoft YaHei UI", 10))
         style.configure("Treeview.Heading", background="#EAF0F5", foreground=COLORS["text"],
-                        relief="flat", padding=(8, 9), font=("Microsoft YaHei UI", 9, "bold"))
+                        relief="flat", padding=(8, 9), font=("Microsoft YaHei UI", 10, "bold"))
         style.map("Treeview", background=[("selected", "#D7EEE9")],
                   foreground=[("selected", COLORS["text"])])
         style.configure("TCombobox", padding=7, font=("Microsoft YaHei UI", 10))
@@ -65,23 +65,20 @@ class InventoryApp(tk.Tk):
         tk.Label(brand, text="试剂耗材管理", bg=COLORS["nav"], fg="white",
                  font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w", padx=20)
 
-        menus = [
-            ("工作台", "⌂"), ("入库登记", "＋"), ("领用登记", "→"),
-            ("实时库存", "▦"), ("盘点差异", "✓"), ("库存流水", "≡"),
-            ("基础资料", "◇"), ("月度归档", "⇩"),
-            ("操作记录", "◎"), ("数据备份", "↻"),
-        ]
-        for label, icon in menus:
+        menus = ["首页", "基础资料", "入库管理", "领用管理", "库存管理", "盘点管理", "报表中心", "系统设置"]
+        for label in menus:
             button = tk.Button(
-                sidebar, text=f"  {icon}   {label}", anchor="w", bd=0, relief="flat",
+                sidebar, text=f"     {label}", anchor="w", bd=0, relief="flat",
                 bg=COLORS["nav"], fg="#D8E6F0", activebackground=COLORS["nav_active"],
                 activeforeground="white", font=("Microsoft YaHei UI", 11),
-                padx=18, pady=11, cursor="hand2", command=lambda p=label: self.show_page(p),
+                padx=18, pady=11, cursor="hand2", highlightthickness=2,
+                highlightbackground=COLORS["nav"], highlightcolor="#79E0CF",
+                command=lambda p=label: self.show_page(p),
             )
             button.pack(fill="x")
             self.nav_buttons[label] = button
         tk.Label(sidebar, text=f"本地单机版  ·  v{__version__}", bg=COLORS["nav"], fg="#8FA9BA",
-                 font=("Microsoft YaHei UI", 8)).pack(side="bottom", pady=18)
+                     font=("Microsoft YaHei UI", 9)).pack(side="bottom", pady=18)
 
         right = tk.Frame(self, bg=COLORS["bg"])
         right.pack(side="left", fill="both", expand=True)
@@ -101,20 +98,23 @@ class InventoryApp(tk.Tk):
         self.content.pack(fill="both", expand=True, padx=26, pady=22)
 
     def show_page(self, page: str) -> None:
+        self.unbind_all("<Control-s>")
         self.current_page = page
         self.page_title.configure(text=page)
         for name, button in self.nav_buttons.items():
             button.configure(bg=COLORS["nav_active"] if name == page else COLORS["nav"],
+                             highlightbackground="#79E0CF" if name == page else COLORS["nav"],
                              fg="white" if name == page else "#D8E6F0")
         for widget in self.content.winfo_children():
             widget.destroy()
         builders = {
-            "工作台": self._dashboard_page, "入库登记": self._inbound_page,
-            "领用登记": self._issue_page, "实时库存": self._inventory_page,
-            "盘点差异": self._stocktake_page,
+            "首页": self._dashboard_page, "入库管理": self._inbound_page,
+            "领用管理": self._issue_page, "库存管理": self._inventory_page,
+            "盘点管理": self._stocktake_page,
             "库存流水": self._transactions_page, "基础资料": self._items_page,
-            "月度归档": self._reports_page,
+            "报表中心": self._reports_page,
             "操作记录": self._audit_page, "数据备份": self._backup_page,
+            "系统设置": self._settings_page,
         }
         builders[page]()
 
@@ -133,21 +133,23 @@ class InventoryApp(tk.Tk):
                  font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
         if subtitle:
             tk.Label(left, text=subtitle, bg=parent.cget("bg"), fg=COLORS["muted"],
-                     font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(3, 0))
+                     font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=(3, 0))
         return row
 
     def _primary_button(self, parent, text: str, command, **pack_options) -> tk.Button:
         btn = tk.Button(parent, text=text, command=command, bg=COLORS["accent"], fg="white",
                         activebackground=COLORS["accent_dark"], activeforeground="white",
                         bd=0, padx=18, pady=9, font=("Microsoft YaHei UI", 10, "bold"),
-                        cursor="hand2")
+                        cursor="hand2", highlightthickness=2, highlightbackground=COLORS["accent"],
+                        highlightcolor=COLORS["text"], takefocus=True)
         btn.pack(**pack_options)
         return btn
 
     def _secondary_button(self, parent, text: str, command, **pack_options) -> tk.Button:
         btn = tk.Button(parent, text=text, command=command, bg="white", fg=COLORS["text"],
                         activebackground="#ECF3F7", bd=1, relief="solid", padx=15, pady=8,
-                        font=("Microsoft YaHei UI", 9), cursor="hand2")
+                        font=("Microsoft YaHei UI", 10), cursor="hand2", takefocus=True,
+                        highlightthickness=2, highlightbackground="white", highlightcolor=COLORS["accent"])
         btn.pack(**pack_options)
         return btn
 
@@ -182,6 +184,10 @@ class InventoryApp(tk.Tk):
             "issue": ("病理科耗材领用登记表", exporter.export_issue),
             "stocktake": ("病理科耗材月度盘点记录表", exporter.export_stocktake),
             "discrepancy": ("病理科耗材盘盈盘亏处理记录表", exporter.export_discrepancy),
+            "inventory": ("实时库存表", lambda _m, _p: exporter.export_inventory()),
+            "inbound_detail": ("入库明细表", lambda _m, _p: exporter.export_inbound_detail()),
+            "issue_detail": ("领用明细表", lambda _m, _p: exporter.export_issue_detail()),
+            "alerts": ("近效期和低库存表", lambda _m, _p: exporter.export_alerts()),
         }
         try:
             name, action = actions[kind]
@@ -190,13 +196,23 @@ class InventoryApp(tk.Tk):
         except (BusinessError, OSError, ValueError) as exc:
             messagebox.showerror("导出失败", str(exc), parent=self)
             return
-        messagebox.showinfo("导出成功", f"已生成：\n{output}", parent=self)
+        self._show_export_success(output)
+
+    def _show_export_success(self, output: Path) -> None:
+        choice = messagebox.askyesnocancel(
+            "导出成功", f"已生成：\n{output}\n\n是：打开文件　否：打开所在目录　取消：关闭",
+            parent=self,
+        )
+        if choice is True:
+            os.startfile(output)
+        elif choice is False:
+            os.startfile(output.parent)
 
     def _dashboard_page(self) -> None:
         metrics = self.service.dashboard()
         header = self._header(self.content, "今日概览", "库存、效期和安全库存状态一目了然")
-        self._primary_button(header, "+ 新增入库", lambda: self.show_page("入库登记"), side="right")
-        self._secondary_button(header, "新增领用", lambda: self.show_page("领用登记"),
+        self._primary_button(header, "+ 新建入库", lambda: self.show_page("入库管理"), side="right")
+        self._secondary_button(header, "新建领用", lambda: self.show_page("领用管理"),
                                side="right", padx=10)
 
         cards = tk.Frame(self.content, bg=COLORS["bg"])
@@ -263,7 +279,7 @@ class InventoryApp(tk.Tk):
         metrics = self.service.inbound_statistics(month)
         header = self._header(self.content, "批次入库", "验收后立即过账，并生成不可修改的库存流水")
         self._primary_button(header, "导出本月台账", lambda: self._export_report("ledger"), side="right")
-        self._secondary_button(header, "查看实时库存", lambda: self.show_page("实时库存"), side="right")
+        self._secondary_button(header, "查看实时库存", lambda: self.show_page("库存管理"), side="right")
         self._module_metrics([
             ("本月入库单", metrics["document_count"], "单", COLORS["accent"]),
             ("入库品种", metrics["item_count"], "种", "#3978C5"),
@@ -317,7 +333,7 @@ class InventoryApp(tk.Tk):
                 messagebox.showerror("无法过账", str(exc), parent=self)
                 return
             messagebox.showinfo("入库成功", f"入库单 {document} 已过账，库存已更新。", parent=self)
-            self.show_page("入库登记")
+            self.show_page("入库管理")
 
         self._primary_button(actions, "确认验收并过账", submit, side="right")
         tk.Label(form, text="过账后数量、批号和有效期不能直接修改；纠错需通过冲销流程。",
@@ -330,7 +346,7 @@ class InventoryApp(tk.Tk):
         header = self._header(self.content, "领用发放", "系统按近效期优先、同效期先进先出的规则自动分配批次")
         self._primary_button(header, "导出本月领用表", lambda: self._export_report("issue"), side="right")
         self._secondary_button(header, "领用退回", self._open_issue_return_dialog, side="right", padx=8)
-        self._secondary_button(header, "查看库存", lambda: self.show_page("实时库存"), side="right")
+        self._secondary_button(header, "查看库存", lambda: self.show_page("库存管理"), side="right")
         self._module_metrics([
             ("本月领用单", metrics["document_count"], "单", COLORS["accent"]),
             ("发放批次", metrics["allocation_count"], "批", "#3978C5"),
@@ -395,7 +411,7 @@ class InventoryApp(tk.Tk):
                 return
             detail = "\n".join(f"批号 {a['batch_no']} · {a['location']} · {a['quantity']}" for a in allocations)
             messagebox.showinfo("发放成功", f"领用单 {document} 已完成。\n\n自动分配：\n{detail}", parent=self)
-            self.show_page("领用登记")
+            self.show_page("领用管理")
 
         self._primary_button(actions, "发放并保存登记", submit, side="right")
         tk.Label(form, text="发放过账即扣减本机库存；已过期批次会自动排除，库存不足时禁止发放。",
@@ -554,7 +570,7 @@ class InventoryApp(tk.Tk):
         except (BusinessError, OSError, ValueError) as exc:
             messagebox.showerror("导出失败", str(exc), parent=self)
             return
-        messagebox.showinfo("导出成功", f"已生成：\n{output}", parent=self)
+        self._show_export_success(output)
 
     def _items_page(self) -> None:
         header = self._header(self.content, "基础资料维护", "统一维护耗材、人员和库位，业务表单自动使用最新可用选项")
@@ -736,7 +752,7 @@ class InventoryApp(tk.Tk):
                         row["action"], row["object_type"], row["object_no"], row["detail"]))
 
     def _reports_page(self) -> None:
-        header = self._header(self.content, "月度归档汇总", "日常导出已放回各业务工作台；这里保留跨模块四表归档")
+        header = self._header(self.content, "报表中心", "库存、入库、领用、流水、盘点和预警报表统一导出")
         self._secondary_button(header, "打开导出目录", lambda: os.startfile(self.paths.exports), side="right")
         panel = self._panel(self.content, fill="both", expand=True)
         controls = tk.Frame(panel, bg="white")
@@ -767,6 +783,10 @@ class InventoryApp(tk.Tk):
                 "issue": ("病理科耗材领用登记表", exporter.export_issue),
                 "stocktake": ("病理科耗材月度盘点记录表", exporter.export_stocktake),
                 "discrepancy": ("病理科耗材盘盈盘亏处理记录表", exporter.export_discrepancy),
+                "inventory": ("实时库存表", lambda _m, _p: exporter.export_inventory()),
+                "inbound_detail": ("入库明细表", lambda _m, _p: exporter.export_inbound_detail()),
+                "issue_detail": ("领用明细表", lambda _m, _p: exporter.export_issue_detail()),
+                "alerts": ("近效期和低库存表", lambda _m, _p: exporter.export_alerts()),
             }
             try:
                 name, action = actions[kind]
@@ -775,7 +795,7 @@ class InventoryApp(tk.Tk):
             except (BusinessError, OSError, ValueError) as exc:
                 messagebox.showerror("导出失败", str(exc), parent=self)
                 return
-            messagebox.showinfo("导出成功", f"已生成：\n{output}", parent=self)
+            self._show_export_success(output)
 
         def run_all():
             try:
@@ -784,34 +804,67 @@ class InventoryApp(tk.Tk):
             except (BusinessError, OSError, ValueError) as exc:
                 messagebox.showerror("导出失败", str(exc), parent=self)
                 return
-            messagebox.showinfo("四份报表已生成", f"共导出 {len(outputs)} 份表格：\n{outputs[0].parent}", parent=self)
+            choice = messagebox.askyesno("月度归档四表已生成",
+                f"已生成二级台账、领用登记表、月度盘点表、盘盈盘亏处理表，共 {len(outputs)} 份。\n\n是否打开归档目录？",
+                parent=self)
+            if choice:
+                os.startfile(outputs[0].parent)
 
-        toolbar = tk.Frame(panel, bg="#F1F7FA")
-        toolbar.pack(fill="x", padx=28, pady=(0, 20))
-        tk.Label(toolbar, text="一键生成当月全部归档表格", bg="#F1F7FA", fg=COLORS["text"],
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left", padx=16, pady=15)
-        self._primary_button(toolbar, "一键导出四表", run_all, side="right", padx=14, pady=8)
+        toolbar = tk.Frame(panel, bg="#EDF6F4", highlightthickness=1, highlightbackground="#BBD8D1")
+        toolbar.pack(fill="x", padx=28, pady=(0, 14))
+        archive_text = tk.Frame(toolbar, bg="#EDF6F4"); archive_text.pack(side="left", fill="x", expand=True, padx=16, pady=12)
+        tk.Label(archive_text, text="月度归档四表", bg="#EDF6F4", fg=COLORS["text"],
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w")
+        tk.Label(archive_text, text="二级台账、领用登记表、月度盘点表、盘盈盘亏处理表",
+                 bg="#EDF6F4", fg=COLORS["muted"], font=("Microsoft YaHei UI", 10)).pack(anchor="w", pady=(3, 0))
+        self._primary_button(toolbar, "一键导出月度归档四表", run_all, side="right", padx=14, pady=12)
 
-        cards = tk.Frame(panel, bg="white")
-        cards.pack(fill="both", expand=True, padx=28, pady=(0, 24))
+        report_list = tk.Frame(panel, bg="white", highlightthickness=1, highlightbackground=COLORS["line"])
+        report_list.pack(fill="both", expand=True, padx=28, pady=(0, 24))
+        list_header = tk.Frame(report_list, bg="#EAF0F5")
+        list_header.pack(fill="x")
+        tk.Label(list_header, text="报表名称与用途", bg="#EAF0F5", fg=COLORS["text"],
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left", padx=16, pady=10)
+        tk.Label(list_header, text="操作", bg="#EAF0F5", fg=COLORS["text"],
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="right", padx=28)
+        report_body = tk.Frame(report_list, bg="white")
+        report_body.pack(fill="both", expand=True)
+        report_body.grid_columnconfigure(0, weight=1, uniform="reports")
+        report_body.grid_columnconfigure(1, weight=1, uniform="reports")
         reports = [
+            ("实时库存表", "导出当前全部批次库存和状态。", "inventory"),
+            ("入库明细表", "导出全部入库单及批次明细。", "inbound_detail"),
+            ("领用明细表", "导出实际分配批次、领用人和用途。", "issue_detail"),
+            ("库存流水表", "导出全部库存变动流水和关联业务单号。", "transactions"),
+            ("近效期和低库存表", "导出近效期、已过期和低库存预警。", "alerts"),
             ("二级台账", "从库存流水导出入库、领用、库存余额与经办信息。", "ledger"),
             ("领用登记表", "按实际发放批次导出领用人、用途及双方签认。", "issue"),
             ("月度盘点表", "自动带出当前批次账面库存，实盘数量留待盘点填写。", "stocktake"),
             ("盘盈盘亏处理表", "导出已登记差异；本月无差异时生成原格式空表。", "discrepancy"),
         ]
         for index, (title, description, kind) in enumerate(reports):
-            card = tk.Frame(cards, bg="white", highlightthickness=1, highlightbackground=COLORS["line"])
-            card.grid(row=index // 2, column=index % 2, sticky="nsew",
-                      padx=(0 if index % 2 == 0 else 9, 9 if index % 2 == 0 else 0), pady=8)
-            cards.grid_columnconfigure(index % 2, weight=1)
-            cards.grid_rowconfigure(index // 2, weight=1)
-            tk.Label(card, text=title, bg="white", fg=COLORS["text"],
-                     font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=18, pady=(16, 5))
-            tk.Label(card, text=description, bg="white", fg=COLORS["muted"], wraplength=340,
-                     justify="left", font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=18)
-            self._secondary_button(card, "导出 Excel", lambda k=kind: run_export(k),
-                                   side="bottom", anchor="e", padx=18, pady=16)
+            row = tk.Frame(report_body, bg="white", highlightthickness=1, highlightbackground=COLORS["line"])
+            row.grid(row=index // 2, column=index % 2, sticky="nsew", padx=4, pady=4)
+            report_body.grid_rowconfigure(index // 2, weight=1)
+            action = self._export_transactions if kind == "transactions" else lambda k=kind: run_export(k)
+            self._secondary_button(row, "导出", action, side="right", padx=10, pady=7)
+            text = tk.Frame(row, bg="white"); text.pack(side="left", fill="x", expand=True, padx=12, pady=7)
+            tk.Label(text, text=title, bg="white", fg=COLORS["text"],
+                     font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+            tk.Label(text, text=description, bg="white", fg=COLORS["muted"],
+                     justify="left", wraplength=420, font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 0))
+
+    def _settings_page(self) -> None:
+        self._header(self.content, "系统设置", "数据备份、操作记录和本机运行信息")
+        panel = self._panel(self.content, fill="both", expand=True)
+        actions = tk.Frame(panel, bg="white")
+        actions.pack(fill="x", padx=30, pady=30)
+        self._primary_button(actions, "立即备份", lambda: self.show_page("数据备份"), side="left")
+        self._secondary_button(actions, "查看操作记录", lambda: self.show_page("操作记录"), side="left", padx=12)
+        self._secondary_button(actions, "打开数据目录", lambda: os.startfile(self.paths.data), side="left")
+        health = self.service.db.health_check()
+        tk.Label(panel, text=f"数据库版本：{health['schema_version']}　完整性：{health['integrity']}　外键异常：{len(health['foreign_keys'])}",
+                 bg="white", fg=COLORS["muted"], font=("Microsoft YaHei UI", 10)).pack(anchor="w", padx=30)
 
     def _backup_page(self) -> None:
         header = self._header(self.content, "数据备份", "生成可独立恢复的 SQLite 数据库副本")

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 
 class Database:
@@ -32,6 +32,17 @@ class Database:
                 "schema_version": conn.execute("SELECT value FROM app_meta WHERE key='schema_version'").fetchone()[0],
             }
 
+    def backup_to(self, destination: Path) -> Path:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source = self.connect()
+        target = sqlite3.connect(destination)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        return destination
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         conn = self.connect()
@@ -54,6 +65,12 @@ class Database:
                     value TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS sys_setting (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS md_item (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     code TEXT NOT NULL UNIQUE,
@@ -66,6 +83,8 @@ class Database:
                     safety_stock_milli INTEGER NOT NULL DEFAULT 0,
                     target_stock_milli INTEGER NOT NULL DEFAULT 0,
                     expiry_warning_days INTEGER NOT NULL DEFAULT 90,
+                    default_location_id INTEGER REFERENCES md_location(id),
+                    remark TEXT NOT NULL DEFAULT '',
                     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
                     created_at TEXT NOT NULL
                 );
@@ -75,6 +94,7 @@ class Database:
                     code TEXT NOT NULL UNIQUE,
                     name TEXT NOT NULL,
                     area TEXT NOT NULL DEFAULT '',
+                    remark TEXT NOT NULL DEFAULT '',
                     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1))
                 );
 
@@ -84,8 +104,18 @@ class Database:
                     name TEXT NOT NULL,
                     position TEXT NOT NULL DEFAULT '',
                     person_type TEXT NOT NULL DEFAULT '科室人员',
+                    remark TEXT NOT NULL DEFAULT '',
                     active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS md_item_category (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL UNIQUE,
+                    sort_no INTEGER NOT NULL DEFAULT 0,
+                    active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
+                    remark TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS inv_batch (
@@ -147,6 +177,45 @@ class Database:
                     UNIQUE(inbound_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS biz_inbound_order (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    inbound_date TEXT NOT NULL,
+                    source_no TEXT NOT NULL DEFAULT '',
+                    inspector TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '已确认',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_inbound_order_detail (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id INTEGER NOT NULL REFERENCES biz_inbound_order(id),
+                    line_no INTEGER NOT NULL,
+                    item_id INTEGER NOT NULL REFERENCES md_item(id),
+                    batch_id INTEGER NOT NULL REFERENCES inv_batch(id),
+                    location_id INTEGER NOT NULL REFERENCES md_location(id),
+                    quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0),
+                    unit_price_milli INTEGER NOT NULL DEFAULT 0 CHECK(unit_price_milli >= 0),
+                    amount_micro INTEGER NOT NULL DEFAULT 0 CHECK(amount_micro >= 0),
+                    reversed_milli INTEGER NOT NULL DEFAULT 0 CHECK(reversed_milli >= 0 AND reversed_milli <= quantity_milli),
+                    note TEXT NOT NULL DEFAULT '',
+                    UNIQUE(order_id, line_no),
+                    UNIQUE(order_id, item_id, batch_id, location_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_inbound_order_reversal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    order_id INTEGER NOT NULL REFERENCES biz_inbound_order(id),
+                    detail_id INTEGER NOT NULL REFERENCES biz_inbound_order_detail(id),
+                    quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0),
+                    reason TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    reversed_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS biz_issue_allocation (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     issue_id INTEGER NOT NULL REFERENCES biz_issue(id),
@@ -166,6 +235,51 @@ class Database:
                     returned_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS biz_issue_order (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    issue_date TEXT NOT NULL,
+                    recipient TEXT NOT NULL,
+                    purpose TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '已完成',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_issue_order_detail (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    order_id INTEGER NOT NULL REFERENCES biz_issue_order(id),
+                    line_no INTEGER NOT NULL,
+                    item_id INTEGER NOT NULL REFERENCES md_item(id),
+                    requested_milli INTEGER NOT NULL CHECK(requested_milli > 0),
+                    issued_milli INTEGER NOT NULL CHECK(issued_milli > 0),
+                    note TEXT NOT NULL DEFAULT '',
+                    UNIQUE(order_id, line_no),
+                    UNIQUE(order_id, item_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_issue_order_allocation (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    detail_id INTEGER NOT NULL REFERENCES biz_issue_order_detail(id),
+                    batch_id INTEGER NOT NULL REFERENCES inv_batch(id),
+                    location_id INTEGER NOT NULL REFERENCES md_location(id),
+                    quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0),
+                    returned_milli INTEGER NOT NULL DEFAULT 0 CHECK(returned_milli >= 0 AND returned_milli <= quantity_milli)
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_issue_order_return (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    order_id INTEGER NOT NULL REFERENCES biz_issue_order(id),
+                    detail_id INTEGER NOT NULL REFERENCES biz_issue_order_detail(id),
+                    allocation_id INTEGER NOT NULL REFERENCES biz_issue_order_allocation(id),
+                    quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0),
+                    reason TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    returned_at TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS inv_transaction (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     transaction_type TEXT NOT NULL,
@@ -178,6 +292,7 @@ class Database:
                     document_id INTEGER NOT NULL,
                     document_no TEXT NOT NULL,
                     operator TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
                     occurred_at TEXT NOT NULL
                 );
 
@@ -241,13 +356,22 @@ class Database:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_batch_expiry ON inv_batch(expiry_date);
+                CREATE INDEX IF NOT EXISTS idx_batch_item_expiry ON inv_batch(item_id, expiry_date, first_inbound_at);
                 CREATE INDEX IF NOT EXISTS idx_balance_batch ON inv_balance(batch_id);
+                CREATE INDEX IF NOT EXISTS idx_balance_location ON inv_balance(location_id, quantity_milli);
                 CREATE INDEX IF NOT EXISTS idx_txn_time ON inv_transaction(occurred_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_time ON sys_audit_log(occurred_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_stocktake_month ON biz_stocktake(stocktake_month);
                 CREATE INDEX IF NOT EXISTS idx_discrepancy_month ON biz_discrepancy(discrepancy_month);
                 CREATE INDEX IF NOT EXISTS idx_inbound_reversal_inbound ON biz_inbound_reversal(inbound_id);
                 CREATE INDEX IF NOT EXISTS idx_issue_return_issue ON biz_issue_return(issue_id);
+                CREATE INDEX IF NOT EXISTS idx_inbound_order_date ON biz_inbound_order(inbound_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_inbound_order_detail_order ON biz_inbound_order_detail(order_id, line_no);
+                CREATE INDEX IF NOT EXISTS idx_inbound_order_reversal_detail ON biz_inbound_order_reversal(detail_id);
+                CREATE INDEX IF NOT EXISTS idx_issue_order_date ON biz_issue_order(issue_date DESC);
+                CREATE INDEX IF NOT EXISTS idx_issue_order_detail_order ON biz_issue_order_detail(order_id, line_no);
+                CREATE INDEX IF NOT EXISTS idx_issue_order_allocation_detail ON biz_issue_order_allocation(detail_id);
+                CREATE INDEX IF NOT EXISTS idx_issue_order_return_allocation ON biz_issue_order_return(allocation_id);
 
                 -- 业务流水与操作审计只能追加，防止应用内或误操作修改既有记录。
                 CREATE TRIGGER IF NOT EXISTS trg_transaction_no_update
@@ -278,6 +402,25 @@ class Database:
             item_columns = {row[1] for row in conn.execute("PRAGMA table_info(md_item)")}
             if "unit_price_milli" not in item_columns:
                 conn.execute("ALTER TABLE md_item ADD COLUMN unit_price_milli INTEGER NOT NULL DEFAULT 0")
+            if "default_location_id" not in item_columns:
+                conn.execute("ALTER TABLE md_item ADD COLUMN default_location_id INTEGER REFERENCES md_location(id)")
+            if "remark" not in item_columns:
+                conn.execute("ALTER TABLE md_item ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
+            location_columns = {row[1] for row in conn.execute("PRAGMA table_info(md_location)")}
+            if "remark" not in location_columns:
+                conn.execute("ALTER TABLE md_location ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
+            person_columns = {row[1] for row in conn.execute("PRAGMA table_info(md_person)")}
+            if "remark" not in person_columns:
+                conn.execute("ALTER TABLE md_person ADD COLUMN remark TEXT NOT NULL DEFAULT ''")
+            transaction_columns = {row[1] for row in conn.execute("PRAGMA table_info(inv_transaction)")}
+            if "reason" not in transaction_columns:
+                conn.execute("ALTER TABLE inv_transaction ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+            conn.execute(
+                """INSERT OR IGNORE INTO md_item_category(code, name, sort_no)
+                   SELECT 'FL-' || printf('%03d', ROW_NUMBER() OVER (ORDER BY category)), category,
+                          ROW_NUMBER() OVER (ORDER BY category)
+                   FROM (SELECT DISTINCT category FROM md_item WHERE trim(category)<>'')"""
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO app_meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -322,6 +465,20 @@ def to_milli(value: str | int | float | Decimal) -> int:
         raise ValueError("数量必须是数字") from exc
     if number <= 0:
         raise ValueError("数量必须大于 0")
+    scaled = number * 1000
+    if scaled != scaled.to_integral_value():
+        raise ValueError("数量最多保留 3 位小数")
+    return int(scaled)
+
+
+def to_nonnegative_milli(value: str | int | float | Decimal) -> int:
+    """Convert stocktake quantities, where zero is a valid physical count."""
+    try:
+        number = Decimal(str(value).strip())
+    except Exception as exc:
+        raise ValueError("数量必须是数字") from exc
+    if number < 0:
+        raise ValueError("数量不能小于 0")
     scaled = number * 1000
     if scaled != scaled.to_integral_value():
         raise ValueError("数量最多保留 3 位小数")

@@ -90,6 +90,76 @@ class ReportExporter:
         workbook.save(destination)
         return destination
 
+    def _simple_export(self, sheet_name: str, headers: list[str], rows: Iterable[Iterable],
+                       filename: str, output_dir: Path | None = None) -> Path:
+        """Create a stable standalone report without depending on a template."""
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = sheet_name[:31]
+        sheet.append(headers)
+        for row in rows:
+            sheet.append([_safe_cell_value(value) for value in row])
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+        for cell in sheet[1]:
+            font = copy(cell.font)
+            font.bold = True
+            cell.font = font
+        for column in sheet.columns:
+            values = ["" if cell.value is None else str(cell.value) for cell in column]
+            sheet.column_dimensions[column[0].column_letter].width = min(max(map(len, values), default=8) + 2, 36)
+        return self._finish(workbook, (output_dir or self.paths.exports) / filename)
+
+    def export_inventory(self, output_dir: Path | None = None) -> Path:
+        rows = self.service.inventory(include_zero=True)
+        return self._simple_export(
+            "实时库存", ["耗材编码", "耗材名称", "规格", "单位", "批号", "有效期", "库位", "数量", "库存状态", "效期状态"],
+            ([r["code"], r["name"], r["specification"], r["unit"], r["batch_no"], r["expiry_date"],
+              r["location_name"], _number(r["quantity_milli"]), r["stock_status"], r["expiry_status"]] for r in rows),
+            "实时库存表.xlsx", output_dir,
+        )
+
+    def export_inbound_detail(self, output_dir: Path | None = None) -> Path:
+        with self.service.db.connect() as conn:
+            rows = conn.execute("""SELECT x.posted_at,x.document_no,x.source_no,i.code,i.name,i.specification,
+                b.batch_no,b.expiry_date,l.name location_name,x.quantity_milli,x.operator,x.note
+                FROM biz_inbound x JOIN md_item i ON i.id=x.item_id JOIN inv_batch b ON b.id=x.batch_id
+                JOIN md_location l ON l.id=x.location_id
+                UNION ALL
+                SELECT o.inbound_date,o.document_no,o.source_no,i.code,i.name,i.specification,
+                b.batch_no,b.expiry_date,l.name,d.quantity_milli,o.inspector,d.note
+                FROM biz_inbound_order o JOIN biz_inbound_order_detail d ON d.order_id=o.id
+                JOIN md_item i ON i.id=d.item_id JOIN inv_batch b ON b.id=d.batch_id
+                JOIN md_location l ON l.id=d.location_id
+                ORDER BY 1 DESC,2 DESC""").fetchall()
+        return self._simple_export("入库明细", ["入库时间","入库单号","来源单号","耗材编码","耗材名称","规格","批号","有效期","库位","数量","验收人","备注"],
+            ([r["posted_at"].replace("T", " "),r["document_no"],r["source_no"],r["code"],r["name"],r["specification"],r["batch_no"],r["expiry_date"],r["location_name"],_number(r["quantity_milli"]),r["operator"],r["note"]] for r in rows),
+            "入库明细表.xlsx", output_dir)
+
+    def export_issue_detail(self, output_dir: Path | None = None) -> Path:
+        with self.service.db.connect() as conn:
+            rows = conn.execute("""SELECT x.posted_at,x.document_no,i.code,i.name,x.recipient,x.purpose,
+                b.batch_no,b.expiry_date,l.name location_name,a.quantity_milli,x.operator,x.note
+                FROM biz_issue x JOIN md_item i ON i.id=x.item_id JOIN biz_issue_allocation a ON a.issue_id=x.id
+                JOIN inv_batch b ON b.id=a.batch_id JOIN md_location l ON l.id=a.location_id
+                UNION ALL
+                SELECT o.issue_date,o.document_no,i.code,i.name,o.recipient,o.purpose,
+                b.batch_no,b.expiry_date,l.name,a.quantity_milli,o.operator,d.note
+                FROM biz_issue_order o JOIN biz_issue_order_detail d ON d.order_id=o.id
+                JOIN md_item i ON i.id=d.item_id JOIN biz_issue_order_allocation a ON a.detail_id=d.id
+                JOIN inv_batch b ON b.id=a.batch_id JOIN md_location l ON l.id=a.location_id
+                ORDER BY 1 DESC,2 DESC""").fetchall()
+        return self._simple_export("领用明细", ["领用时间","领用单号","耗材编码","耗材名称","领用人","用途","批号","有效期","库位","数量","操作人","备注"],
+            ([r["posted_at"].replace("T", " "),r["document_no"],r["code"],r["name"],r["recipient"],r["purpose"],r["batch_no"],r["expiry_date"],r["location_name"],_number(r["quantity_milli"]),r["operator"],r["note"]] for r in rows),
+            "领用明细表.xlsx", output_dir)
+
+    def export_alerts(self, output_dir: Path | None = None) -> Path:
+        rows = self.service.inventory(include_zero=True)
+        filtered = [r for r in rows if r["stock_status"] != "正常" or r["expiry_status"] != "正常"]
+        return self._simple_export("库存预警", ["耗材编码","耗材名称","批号","有效期","库位","数量","库存状态","效期状态"],
+            ([r["code"],r["name"],r["batch_no"],r["expiry_date"],r["location_name"],_number(r["quantity_milli"]),r["stock_status"],r["expiry_status"]] for r in filtered),
+            "近效期和低库存表.xlsx", output_dir)
+
     def export_ledger(self, month: str, manager: str, output_dir: Path | None = None) -> Path:
         month = self.service.validate_month(month)
         year, month_number = self._month_parts(month)

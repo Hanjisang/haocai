@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from .database import Database, format_milli, to_milli
+from .database import Database, format_milli, to_milli, to_nonnegative_milli
 
 
 class BusinessError(Exception):
@@ -74,6 +74,7 @@ class InventoryService:
             "item": ("md_item", "耗材"),
             "person": ("md_person", "人员"),
             "location": ("md_location", "库位"),
+            "category": ("md_item_category", "耗材分类"),
         }
         try:
             return specs[kind]
@@ -120,6 +121,11 @@ class InventoryService:
                 )
                 if any(conn.execute(sql, ids).fetchone() for sql in reference_sql):
                     raise BusinessError("勾选库位中存在库存或业务记录，不能删除；请改为停用")
+            if kind == "category":
+                names = [row["name"] for row in rows]
+                name_placeholders = ",".join("?" for _ in names)
+                if conn.execute(f"SELECT 1 FROM md_item WHERE category IN ({name_placeholders}) LIMIT 1", names).fetchone():
+                    raise BusinessError("分类已被耗材使用，不能删除；请改为停用")
             conn.execute(f"DELETE FROM {table} WHERE id IN ({placeholders})", ids)
             for row in rows:
                 self._audit(conn, operator, "删除", object_type, row["id"], row["code"],
@@ -145,6 +151,48 @@ class InventoryService:
             if active_only:
                 sql += " WHERE active = 1"
             return conn.execute(sql + " ORDER BY code").fetchall()
+
+    def list_categories(self, active_only: bool = True) -> list[sqlite3.Row]:
+        with self.db.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM md_item_category WHERE (?=0 OR active=1) ORDER BY sort_no, code",
+                (int(active_only),),
+            ).fetchall()
+
+    def add_category(self, *, code: str, name: str, sort_no: int = 0,
+                     remark: str = "", operator: str = "本机管理员") -> int:
+        code, name = code.strip().upper(), name.strip()
+        if not code or not name:
+            raise BusinessError("分类编码和分类名称不能为空")
+        with self.db.transaction() as conn:
+            try:
+                record_id = conn.execute(
+                    "INSERT INTO md_item_category(code,name,sort_no,remark) VALUES(?,?,?,?)",
+                    (code, name, int(sort_no), remark.strip()),
+                ).lastrowid
+            except sqlite3.IntegrityError as exc:
+                raise BusinessError("分类编码或分类名称已存在") from exc
+            self._audit(conn, operator, "新增", "耗材分类", record_id, code, name)
+            return record_id
+
+    def update_category(self, *, category_id: int, code: str, name: str,
+                        sort_no: int = 0, remark: str = "",
+                        operator: str = "本机管理员") -> None:
+        code, name = code.strip().upper(), name.strip()
+        if not code or not name:
+            raise BusinessError("分类编码和分类名称不能为空")
+        with self.db.transaction() as conn:
+            old = conn.execute("SELECT name FROM md_item_category WHERE id=?", (category_id,)).fetchone()
+            if not old:
+                raise BusinessError("耗材分类不存在")
+            try:
+                conn.execute("UPDATE md_item_category SET code=?,name=?,sort_no=?,remark=? WHERE id=?",
+                             (code, name, int(sort_no), remark.strip(), category_id))
+            except sqlite3.IntegrityError as exc:
+                raise BusinessError("分类编码或分类名称已存在") from exc
+            if old["name"] != name:
+                conn.execute("UPDATE md_item SET category=? WHERE category=?", (name, old["name"]))
+            self._audit(conn, operator, "编辑", "耗材分类", category_id, code, name)
 
     def add_person(self, *, code: str, name: str, position: str,
                    person_type: str, operator: str = "本机管理员") -> int:
@@ -446,6 +494,7 @@ class InventoryService:
                    ORDER BY b.expiry_date, b.first_inbound_at, bal.id""",
                 (item_id, today),
             ).fetchall()
+
             available = sum(row["quantity_milli"] for row in candidates)
             if available < qty:
                 raise BusinessError(
@@ -534,21 +583,44 @@ class InventoryService:
             self._audit(conn, operator, "领用退回", "领用单", issue["id"], issue["document_no"], f"退回单 {reversal_no}：{reason}")
             return reversal_no
 
-    def inventory(self, keyword: str = "") -> list[sqlite3.Row]:
+    def inventory(self, keyword: str = "", *, include_zero: bool = False,
+                  category: str = "", location_id: int | None = None,
+                  alert: str = "") -> list[sqlite3.Row]:
         like = f"%{keyword.strip()}%"
+        zero_clause = "" if include_zero else "AND bal.quantity_milli>0"
+        category_clause = "AND i.category=?" if category.strip() else ""
+        location_clause = "AND l.id=?" if location_id is not None else ""
+        params: list[object] = [like, like, like]
+        if category.strip():
+            params.append(category.strip())
+        if location_id is not None:
+            params.append(location_id)
         with self.db.connect() as conn:
-            return conn.execute(
-                """SELECT i.id item_id, b.id batch_id, l.id location_id, i.code, i.name, i.specification, i.unit, i.safety_stock_milli,
+            rows = conn.execute(
+                f"""SELECT i.id item_id, b.id batch_id, l.id location_id, i.code, i.name, i.category, i.specification, i.unit, i.safety_stock_milli,
                           b.batch_no, b.expiry_date, l.name AS location_name,
                           bal.quantity_milli,
-                          CAST(julianday(b.expiry_date)-julianday(date('now','localtime')) AS INTEGER) days_left
+                          CAST(julianday(b.expiry_date)-julianday(date('now','localtime')) AS INTEGER) days_left,
+                          CASE WHEN bal.quantity_milli=0 THEN '零库存'
+                               WHEN bal.quantity_milli<i.safety_stock_milli THEN '低库存' ELSE '正常' END stock_status,
+                          CASE WHEN date(b.expiry_date)<date('now','localtime') THEN '已过期'
+                               WHEN date(b.expiry_date)<=date('now','localtime','+30 day') THEN '30天内到期'
+                               WHEN date(b.expiry_date)<=date('now','localtime','+60 day') THEN '60天内到期'
+                               WHEN date(b.expiry_date)<=date('now','localtime','+90 day') THEN '90天内到期'
+                               ELSE '正常' END expiry_status
                    FROM inv_balance bal
                    JOIN inv_batch b ON b.id=bal.batch_id
                    JOIN md_item i ON i.id=b.item_id
                    JOIN md_location l ON l.id=bal.location_id
-                   WHERE bal.quantity_milli>0 AND (i.code LIKE ? OR i.name LIKE ? OR b.batch_no LIKE ?)
-                   ORDER BY i.code, b.expiry_date, l.code""", (like, like, like)
+                   WHERE (i.code LIKE ? OR i.name LIKE ? OR b.batch_no LIKE ?)
+                     {zero_clause} {category_clause} {location_clause}
+                   ORDER BY i.code, b.expiry_date, l.code""", params
             ).fetchall()
+        if alert == "低库存":
+            return [row for row in rows if row["stock_status"] == "低库存"]
+        if alert in {"30天内到期", "60天内到期", "90天内到期", "已过期"}:
+            return [row for row in rows if row["expiry_status"] == alert]
+        return rows
 
     def stocktake_candidates(self) -> list[sqlite3.Row]:
         """盘点候选必须包含已有库存余额记录，即使余额为零也可录入。"""
@@ -576,22 +648,51 @@ class InventoryService:
         """返回全部库存流水，供审计和 Excel 导出使用。"""
         return self.transactions(1_000_000)
 
+    def list_stocktakes(self, month: str = "") -> list[sqlite3.Row]:
+        params: list[object] = []
+        where = ""
+        if month.strip():
+            where = "WHERE st.stocktake_month=?"
+            params.append(self.validate_month(month))
+        with self.db.connect() as conn:
+            return conn.execute(f"""SELECT st.*,
+                COUNT(line.id) line_count,
+                SUM(CASE WHEN line.actual_milli IS NOT NULL THEN 1 ELSE 0 END) counted_count,
+                SUM(CASE WHEN COALESCE(line.difference_milli,0)<>0 THEN 1 ELSE 0 END) difference_count
+                FROM biz_stocktake st LEFT JOIN biz_stocktake_line line ON line.stocktake_id=st.id
+                {where} GROUP BY st.id ORDER BY st.id DESC""", params).fetchall()
+
+    def stocktake_lines(self, stocktake_id: int) -> list[sqlite3.Row]:
+        with self.db.connect() as conn:
+            return conn.execute("""SELECT line.*,i.code item_code,i.name item_name,i.specification,i.unit,
+                b.batch_no,b.expiry_date,l.name location_name
+                FROM biz_stocktake_line line JOIN inv_batch b ON b.id=line.batch_id
+                JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=line.location_id
+                WHERE line.stocktake_id=? ORDER BY i.code,b.expiry_date,l.code""", (stocktake_id,)).fetchall()
+
     def create_stocktake(self, *, month: str, operator: str = "本机管理员",
-                         stocktake_date: str = "") -> tuple[int, str]:
+                         stocktake_date: str = "", location_id: int | None = None,
+                         category: str = "") -> tuple[int, str]:
         """创建盘点快照，只保存账面数量，不修改库存。"""
         month = self.validate_month(month)
         now = stocktake_date.strip() or datetime.now().isoformat(timespec="seconds")
         with self.db.transaction() as conn:
             no = self._next_document_no(conn, "PD", "biz_stocktake", now)
             stocktake_id = conn.execute(
-                "INSERT INTO biz_stocktake(document_no, stocktake_month, stocktake_date, operator, created_at) VALUES(?,?,?,?,?)",
-                (no, month, now[:10], operator.strip() or "本机管理员", now),
+                "INSERT INTO biz_stocktake(document_no, stocktake_month, stocktake_date, operator, status, created_at) VALUES(?,?,?,?,?,?)",
+                (no, month, now[:10], operator.strip() or "本机管理员", "草稿", now),
             ).lastrowid
+            clauses = ["i.active=1", "l.active=1"]
+            params: list[object] = []
+            if location_id is not None:
+                clauses.append("l.id=?"); params.append(location_id)
+            if category.strip():
+                clauses.append("i.category=?"); params.append(category.strip())
             candidates = conn.execute(
-                """SELECT b.id batch_id, l.id location_id, bal.quantity_milli
+                f"""SELECT b.id batch_id, l.id location_id, bal.quantity_milli
                    FROM inv_balance bal JOIN inv_batch b ON b.id=bal.batch_id
                    JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=bal.location_id
-                   WHERE i.active=1 AND l.active=1 ORDER BY i.code, b.expiry_date, l.code"""
+                   WHERE {' AND '.join(clauses)} ORDER BY i.code, b.expiry_date, l.code""", params
             ).fetchall()
             if not candidates:
                 raise BusinessError("当前没有可盘点的库存批次")
@@ -604,11 +705,11 @@ class InventoryService:
 
     def update_stocktake_line(self, *, line_id: int, actual: str, reason: str = "") -> None:
         """录入盘点实盘数；此操作只改盘点草稿，不改库存。"""
-        actual_milli = to_milli(actual)
+        actual_milli = to_nonnegative_milli(actual)
         with self.db.transaction() as conn:
             row = conn.execute("""SELECT line.id, line.book_milli, st.status
                 FROM biz_stocktake_line line JOIN biz_stocktake st ON st.id=line.stocktake_id WHERE line.id=?""", (line_id,)).fetchone()
-            if not row or row["status"] != "盘点中":
+            if not row or row["status"] not in ("盘点中", "草稿"):
                 raise BusinessError("盘点明细不存在或已确认，不能修改")
             difference = actual_milli - row["book_milli"]
             if difference and not reason.strip():
@@ -620,7 +721,7 @@ class InventoryService:
     def cancel_stocktake(self, *, stocktake_id: int, operator: str = "本机管理员") -> None:
         with self.db.transaction() as conn:
             row = conn.execute("SELECT document_no,status FROM biz_stocktake WHERE id=?", (stocktake_id,)).fetchone()
-            if not row or row["status"] != "盘点中":
+            if not row or row["status"] not in ("盘点中", "草稿"):
                 raise BusinessError("盘点单不存在或已完成")
             conn.execute("UPDATE biz_stocktake SET status='已取消' WHERE id=?", (stocktake_id,))
             self._audit(conn, operator, "取消盘点", "盘点单", stocktake_id, row["document_no"], "取消盘点草稿")
@@ -630,7 +731,7 @@ class InventoryService:
         now = datetime.now().isoformat(timespec="seconds")
         with self.db.transaction() as conn:
             stocktake = conn.execute("SELECT * FROM biz_stocktake WHERE id=?", (stocktake_id,)).fetchone()
-            if not stocktake or stocktake["status"] != "盘点中":
+            if not stocktake or stocktake["status"] not in ("盘点中", "草稿"):
                 raise BusinessError("盘点单不存在、已完成或已取消")
             lines = conn.execute("SELECT * FROM biz_stocktake_line WHERE stocktake_id=?", (stocktake_id,)).fetchall()
             if not lines or any(row["actual_milli"] is None for row in lines):
@@ -652,7 +753,7 @@ class InventoryService:
                 item_id = conn.execute("SELECT item_id FROM inv_batch WHERE id=?", (line["batch_id"],)).fetchone()[0]
                 did = conn.execute("""INSERT INTO biz_discrepancy(document_no,discrepancy_month,discovered_at,item_id,batch_id,location_id,
                     book_milli,actual_milli,difference_milli,difference_type,reason,operator,status,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (stocktake["stocktake_month"],stocktake["stocktake_month"],now,item_id,line["batch_id"],line["location_id"],line["book_milli"],actual,difference,dtype,line["reason"],operator,"已调整",now)).lastrowid
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (dno,stocktake["stocktake_month"],now,item_id,line["batch_id"],line["location_id"],line["book_milli"],actual,difference,dtype,line["reason"],operator,"已调整",now)).lastrowid
                 conn.execute("""INSERT INTO inv_transaction(transaction_type,batch_id,location_id,quantity_milli,before_milli,after_milli,
                     document_type,document_id,document_no,operator,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                     (dtype,line["batch_id"],line["location_id"],difference,line["book_milli"],actual,"盘点调整",did,dno,operator,now))

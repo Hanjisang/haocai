@@ -34,7 +34,7 @@ class InventoryServiceTests(unittest.TestCase):
         health = self.db.health_check()
         self.assertEqual(health["integrity"], "ok")
         self.assertEqual(health["foreign_keys"], [])
-        self.assertEqual(health["schema_version"], "5")
+        self.assertEqual(health["schema_version"], "7")
 
     def test_stocktake_does_not_change_inventory_until_confirmation(self):
         self.inbound("ST-B01", 365, "10")
@@ -54,6 +54,29 @@ class InventoryServiceTests(unittest.TestCase):
             self.service.update_stocktake_line(line_id=line["id"], actual="9")
         with self.assertRaises(BusinessError):
             self.service.confirm_stocktake(stocktake_id=stocktake_id)
+
+    def test_stocktake_list_loads_draft_and_can_resume_operation(self):
+        self.inbound("ST-LIST", 365, "10")
+        stocktake_id, document_no = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        listed = self.service.list_stocktakes(date.today().strftime("%Y-%m"))
+        self.assertEqual(listed[0]["id"], stocktake_id)
+        self.assertEqual(listed[0]["document_no"], document_no)
+        self.assertEqual(listed[0]["status"], "草稿")
+        self.assertEqual(listed[0]["line_count"], 1)
+        line = self.service.stocktake_lines(stocktake_id)[0]
+        self.service.update_stocktake_line(line_id=line["id"], actual="10")
+        resumed = self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]
+        self.assertEqual(resumed["counted_count"], 1)
+        self.service.confirm_stocktake(stocktake_id=stocktake_id)
+        self.assertEqual(self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]["status"], "已完成")
+
+    def test_stocktake_scope_can_filter_by_location_and_category(self):
+        self.inbound("ST-SCOPE", 365, "3")
+        stocktake_id, _ = self.service.create_stocktake(
+            month=date.today().strftime("%Y-%m"), location_id=self.location["id"],
+            category=self.item["category"],
+        )
+        self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), 1)
 
     def test_inbound_reversal_creates_reverse_flow_and_preserves_original(self):
         document = self.inbound("REV-B01", 365, "10")
