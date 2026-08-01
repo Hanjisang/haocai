@@ -14,7 +14,7 @@
 - 应用版本：v0.7.1
 - 技术栈：Python 3.12、Tkinter、SQLite、openpyxl、PyInstaller
 - 运行方式：Windows 本地单机，不依赖网络服务
-- 数据库版本：Schema 7
+- 数据库版本：Schema 8
 - 自动化测试：54 项通过
 - 最新本地发布：`病理科耗材管理_v0.7.1-20260801-154206.exe`
 - SHA-256：`05B8A61EEE5AFA0054B2992534A5069A48976F0D227538B053C420B1FC2C3234`

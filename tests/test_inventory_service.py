@@ -34,7 +34,7 @@ class InventoryServiceTests(unittest.TestCase):
         health = self.db.health_check()
         self.assertEqual(health["integrity"], "ok")
         self.assertEqual(health["foreign_keys"], [])
-        self.assertEqual(health["schema_version"], "7")
+        self.assertEqual(health["schema_version"], "8")
 
     def test_stocktake_does_not_change_inventory_until_confirmation(self):
         self.inbound("ST-B01", 365, "10")
@@ -62,7 +62,7 @@ class InventoryServiceTests(unittest.TestCase):
         self.assertEqual(listed[0]["id"], stocktake_id)
         self.assertEqual(listed[0]["document_no"], document_no)
         self.assertEqual(listed[0]["status"], "草稿")
-        self.assertEqual(listed[0]["line_count"], 1)
+        self.assertEqual(listed[0]["line_count"], len(self.service.list_items(active_only=False)))
         line = self.service.stocktake_lines(stocktake_id)[0]
         self.service.update_stocktake_line(line_id=line["id"], actual="10")
         resumed = self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]
@@ -92,8 +92,9 @@ class InventoryServiceTests(unittest.TestCase):
                     (batch_id, self.location["id"], 1000),
                 )
         stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
-        self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), 125)
-        self.assertEqual(self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]["line_count"], 125)
+        expected = 125 + len(self.service.list_items(active_only=False)) - 1
+        self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), expected)
+        self.assertEqual(self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]["line_count"], expected)
 
     def test_stocktake_includes_disabled_item_with_existing_balance(self):
         self.inbound("ST-DISABLED", 365, "1")
@@ -105,9 +106,25 @@ class InventoryServiceTests(unittest.TestCase):
             conn.execute("UPDATE md_item SET active=0 WHERE id=?", (self.item["id"],))
         stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
         lines = self.service.stocktake_lines(stocktake_id)
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(lines[0]["item_code"], self.item["code"])
-        self.assertEqual(lines[0]["book_milli"], 0)
+        disabled = next(row for row in lines if row["item_code"] == self.item["code"])
+        self.assertEqual(disabled["book_milli"], 0)
+
+    def test_stocktake_includes_every_master_item_without_inventory(self):
+        self.service.add_item(
+            code="NO-STOCK", name="无库存耗材", specification="测试规格",
+            manufacturer="测试厂家", category="常规耗材", unit="盒",
+            safety_stock="", target_stock="", warning_days=90,
+        )
+        stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        lines = self.service.stocktake_lines(stocktake_id)
+        self.assertEqual(
+            {row["item_code"] for row in lines},
+            {row["code"] for row in self.service.list_items(active_only=False)},
+        )
+        no_stock = next(row for row in lines if row["item_code"] == "NO-STOCK")
+        self.assertLess(no_stock["id"], 0)
+        self.assertEqual(no_stock["book_milli"], 0)
+        self.service.update_stocktake_line(line_id=no_stock["id"], actual="0")
 
     def test_inbound_reversal_creates_reverse_flow_and_preserves_original(self):
         document = self.inbound("REV-B01", 365, "10")

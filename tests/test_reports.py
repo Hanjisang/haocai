@@ -145,10 +145,10 @@ class ReportExporterTests(unittest.TestCase):
         output = self.exporter.export_stocktake(self.month, "盘点人")
         workbook = load_workbook(output, data_only=False)
         sheet = workbook["月度盘点记录表"]
-        self.assertEqual(sheet["B4"].value, self.item["name"])
-        self.assertEqual(sheet["G4"].value, 5.5)
-        self.assertIsNone(sheet["H4"].value)
-        self.assertTrue(str(sheet["I4"].value).startswith("=IF("))
+        item_row = next(row for row in range(4, sheet.max_row + 1) if sheet.cell(row, 2).value == self.item["name"])
+        self.assertEqual(sheet.cell(item_row, 7).value, 5.5)
+        self.assertIsNone(sheet.cell(item_row, 8).value)
+        self.assertTrue(str(sheet.cell(item_row, 9).value).startswith("=IF("))
 
     def test_export_all_creates_four_workbooks(self):
         outputs = self.exporter.export_all(self.month, "王管理员")

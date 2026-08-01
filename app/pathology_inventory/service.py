@@ -655,20 +655,32 @@ class InventoryService:
             params.append(self.validate_month(month))
         with self.db.connect() as conn:
             return conn.execute(f"""SELECT st.*,
-                COUNT(line.id) line_count,
-                SUM(CASE WHEN line.actual_milli IS NOT NULL THEN 1 ELSE 0 END) counted_count,
-                SUM(CASE WHEN COALESCE(line.difference_milli,0)<>0 THEN 1 ELSE 0 END) difference_count
-                FROM biz_stocktake st LEFT JOIN biz_stocktake_line line ON line.stocktake_id=st.id
-                {where} GROUP BY st.id ORDER BY st.id DESC""", params).fetchall()
+                (SELECT COUNT(*) FROM biz_stocktake_line b WHERE b.stocktake_id=st.id)
+                  + (SELECT COUNT(*) FROM biz_stocktake_item_line i WHERE i.stocktake_id=st.id) line_count,
+                (SELECT COUNT(*) FROM biz_stocktake_line b WHERE b.stocktake_id=st.id AND b.actual_milli IS NOT NULL)
+                  + (SELECT COUNT(*) FROM biz_stocktake_item_line i WHERE i.stocktake_id=st.id AND i.actual_milli IS NOT NULL) counted_count,
+                (SELECT COUNT(*) FROM biz_stocktake_line b WHERE b.stocktake_id=st.id AND COALESCE(b.difference_milli,0)<>0)
+                  + (SELECT COUNT(*) FROM biz_stocktake_item_line i WHERE i.stocktake_id=st.id AND COALESCE(i.difference_milli,0)<>0) difference_count
+                FROM biz_stocktake st {where} ORDER BY st.id DESC""", params).fetchall()
 
     def stocktake_lines(self, stocktake_id: int) -> list[sqlite3.Row]:
         """完整返回盘点单的全部明细，不分页、不设置100条上限。"""
         with self.db.connect() as conn:
-            return conn.execute("""SELECT line.*,i.code item_code,i.name item_name,i.specification,i.unit,
+            return conn.execute("""SELECT line.id id,line.stocktake_id,line.book_milli,line.actual_milli,
+                line.difference_milli,line.difference_type,line.reason,line.handling,line.status,
+                i.code item_code,i.name item_name,i.specification,i.unit,
                 b.batch_no,b.expiry_date,l.name location_name
                 FROM biz_stocktake_line line JOIN inv_batch b ON b.id=line.batch_id
                 JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=line.location_id
-                WHERE line.stocktake_id=? ORDER BY i.code,b.expiry_date,l.code""", (stocktake_id,)).fetchall()
+                WHERE line.stocktake_id=?
+                UNION ALL
+                SELECT -line.id id,line.stocktake_id,line.book_milli,line.actual_milli,
+                line.difference_milli,line.difference_type,line.reason,line.handling,line.status,
+                i.code item_code,i.name item_name,i.specification,i.unit,
+                '无库存批次' batch_no,'' expiry_date,COALESCE(l.name,'未指定库位') location_name
+                FROM biz_stocktake_item_line line JOIN md_item i ON i.id=line.item_id
+                LEFT JOIN md_location l ON l.id=line.location_id WHERE line.stocktake_id=?
+                ORDER BY item_code,expiry_date,location_name""", (stocktake_id, stocktake_id)).fetchall()
 
     def create_stocktake(self, *, month: str, operator: str = "本机管理员",
                          stocktake_date: str = "", location_id: int | None = None,
@@ -696,19 +708,51 @@ class InventoryService:
                    JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=bal.location_id
                    WHERE {' AND '.join(clauses)} ORDER BY i.code, b.expiry_date, l.code""", params
             ).fetchall()
-            if not candidates:
-                raise BusinessError("当前没有可盘点的库存批次")
             conn.executemany(
                 "INSERT INTO biz_stocktake_line(stocktake_id,batch_id,location_id,book_milli,status) VALUES(?,?,?,?,?)",
                 [(stocktake_id, row["batch_id"], row["location_id"], row["quantity_milli"], "待盘点") for row in candidates],
             )
-            self._audit(conn, operator, "创建盘点", "盘点单", stocktake_id, no, f"{month} 快照 {len(candidates)} 条")
+            item_clauses = ["1=1"]
+            item_params: list[object] = []
+            if category.strip():
+                item_clauses.append("i.category=?"); item_params.append(category.strip())
+            location_filter = "AND bal.location_id=?" if location_id is not None else ""
+            if location_id is not None:
+                item_params.append(location_id)
+            empty_items = conn.execute(
+                f"""SELECT i.id item_id FROM md_item i
+                    WHERE {' AND '.join(item_clauses)} AND NOT EXISTS (
+                      SELECT 1 FROM inv_batch b JOIN inv_balance bal ON bal.batch_id=b.id
+                      WHERE b.item_id=i.id {location_filter}
+                    ) ORDER BY i.code""", item_params
+            ).fetchall()
+            conn.executemany(
+                "INSERT INTO biz_stocktake_item_line(stocktake_id,item_id,location_id,book_milli,status) VALUES(?,?,?,?,?)",
+                [(stocktake_id, row["item_id"], location_id, 0, "待盘点") for row in empty_items],
+            )
+            total = len(candidates) + len(empty_items)
+            if not total:
+                raise BusinessError("基础资料中没有可盘点的耗材")
+            self._audit(conn, operator, "创建盘点", "盘点单", stocktake_id, no, f"{month} 快照 {total} 条")
             return stocktake_id, no
 
     def update_stocktake_line(self, *, line_id: int, actual: str, reason: str = "") -> None:
         """录入盘点实盘数；此操作只改盘点草稿，不改库存。"""
         actual_milli = to_nonnegative_milli(actual)
         with self.db.transaction() as conn:
+            if line_id < 0:
+                virtual_id = -line_id
+                row = conn.execute("""SELECT line.id, line.book_milli, st.status
+                    FROM biz_stocktake_item_line line JOIN biz_stocktake st ON st.id=line.stocktake_id
+                    WHERE line.id=?""", (virtual_id,)).fetchone()
+                if not row or row["status"] not in ("盘点中", "草稿"):
+                    raise BusinessError("盘点明细不存在或已确认，不能修改")
+                difference = actual_milli - row["book_milli"]
+                if difference:
+                    raise BusinessError("该耗材尚无库存批次。如发现实物，请先办理入库并填写批号、有效期和库位，再重新创建盘点单")
+                conn.execute("""UPDATE biz_stocktake_item_line SET actual_milli=0,difference_milli=0,
+                    difference_type='无差异',reason=?,status='已盘点' WHERE id=?""", (reason.strip(), virtual_id))
+                return
             row = conn.execute("""SELECT line.id, line.book_milli, st.status
                 FROM biz_stocktake_line line JOIN biz_stocktake st ON st.id=line.stocktake_id WHERE line.id=?""", (line_id,)).fetchone()
             if not row or row["status"] not in ("盘点中", "草稿"):
@@ -736,7 +780,15 @@ class InventoryService:
             if not stocktake or stocktake["status"] not in ("盘点中", "草稿"):
                 raise BusinessError("盘点单不存在、已完成或已取消")
             lines = conn.execute("SELECT * FROM biz_stocktake_line WHERE stocktake_id=?", (stocktake_id,)).fetchall()
-            if not lines or any(row["actual_milli"] is None for row in lines):
+            item_lines = conn.execute("SELECT * FROM biz_stocktake_item_line WHERE stocktake_id=?", (stocktake_id,)).fetchall()
+            if not lines and not item_lines:
+                raise BusinessError("盘点单没有明细")
+            # 无库存批次的基础资料行，未填写时按账面零库存确认；这些行仍会在
+            # 盘点窗口和导出表中完整展示，避免用户逐条重复录入 0。
+            conn.execute("""UPDATE biz_stocktake_item_line SET actual_milli=0,difference_milli=0,
+                difference_type='无差异',status='已盘点'
+                WHERE stocktake_id=? AND actual_milli IS NULL""", (stocktake_id,))
+            if any(row["actual_milli"] is None for row in lines):
                 raise BusinessError("所有盘点明细都填写实盘数量后才能确认")
             for line in lines:
                 difference = line["difference_milli"] or 0
@@ -769,8 +821,7 @@ class InventoryService:
         if not lines:
             raise BusinessError("盘点明细不能为空")
         stocktake_id, document_no = self.create_stocktake(month=month, operator=operator, stocktake_date=stocktake_date)
-        with self.db.connect() as conn:
-            line_ids = [row["id"] for row in conn.execute("SELECT id FROM biz_stocktake_line WHERE stocktake_id=? ORDER BY id", (stocktake_id,)).fetchall()]
+        line_ids = [row["id"] for row in self.stocktake_lines(stocktake_id)]
         for line_id, line in zip(line_ids, lines):
             self.update_stocktake_line(line_id=line_id, actual=line["actual"], reason=line.get("reason", ""))
         self.confirm_stocktake(stocktake_id=stocktake_id, operator=operator)
@@ -872,7 +923,16 @@ class InventoryService:
                    JOIN inv_batch b ON b.id=line.batch_id
                    JOIN md_item i ON i.id=b.item_id
                    JOIN md_location l ON l.id=line.location_id
-                   WHERE st.stocktake_month=? ORDER BY i.code, b.expiry_date, l.code""", (month,)
+                   WHERE st.stocktake_month=?
+                   UNION ALL
+                   SELECT i.name item_name,i.specification,i.unit,'无库存批次' batch_no,'' expiry_date,
+                          COALESCE(l.name,'未指定库位') location_name,line.book_milli,line.actual_milli,
+                          line.difference_milli,line.difference_type,line.reason,line.handling,line.status
+                   FROM biz_stocktake st
+                   JOIN biz_stocktake_item_line line ON line.stocktake_id=st.id
+                   JOIN md_item i ON i.id=line.item_id
+                   LEFT JOIN md_location l ON l.id=line.location_id
+                   WHERE st.stocktake_month=? ORDER BY item_name, expiry_date, location_name""", (month, month)
             ).fetchall()
             if saved:
                 return saved
@@ -887,8 +947,13 @@ class InventoryService:
                    JOIN inv_batch b ON b.id=bal.batch_id
                    JOIN md_item i ON i.id=b.item_id
                    JOIN md_location l ON l.id=bal.location_id
-                   WHERE bal.quantity_milli>0
-                   ORDER BY i.code, b.expiry_date, l.code"""
+                   UNION ALL
+                   SELECT i.name item_name,i.specification,i.unit,'无库存批次' batch_no,'' expiry_date,
+                          '未指定库位' location_name,0 book_milli,NULL actual_milli,NULL difference_milli,
+                          '' difference_type,'' reason,'' handling,'待盘点' status
+                   FROM md_item i WHERE NOT EXISTS (
+                     SELECT 1 FROM inv_batch b JOIN inv_balance bal ON bal.batch_id=b.id WHERE b.item_id=i.id
+                   ) ORDER BY item_name,expiry_date,location_name"""
             ).fetchall()
 
     def discrepancy_report(self, month: str) -> list[sqlite3.Row]:

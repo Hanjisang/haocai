@@ -54,7 +54,7 @@ class RefactorRequirementTests(unittest.TestCase):
         )
 
     def test_schema_seven_has_categories_reason_and_required_indexes(self):
-        self.assertEqual(self.db.health_check()["schema_version"], "7")
+        self.assertEqual(self.db.health_check()["schema_version"], "8")
         with self.db.connect() as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             columns = {row[1] for row in conn.execute("PRAGMA table_info(inv_transaction)")}

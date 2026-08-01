@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class Database:
@@ -331,6 +331,21 @@ class Database:
                     handling TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT '待盘点',
                     UNIQUE(stocktake_id, batch_id, location_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_stocktake_item_line (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    stocktake_id INTEGER NOT NULL REFERENCES biz_stocktake(id),
+                    item_id INTEGER NOT NULL REFERENCES md_item(id),
+                    location_id INTEGER REFERENCES md_location(id),
+                    book_milli INTEGER NOT NULL DEFAULT 0,
+                    actual_milli INTEGER,
+                    difference_milli INTEGER,
+                    difference_type TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    handling TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '待盘点',
+                    UNIQUE(stocktake_id, item_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS biz_discrepancy (

@@ -114,17 +114,18 @@ class MultiDocumentServiceTests(unittest.TestCase):
         issue,_=self.facade.post_issue(item_id=self.items[0]["id"],quantity="1",recipient="本机管理员",position="",purpose="兼容")
         self.assertTrue(inbound.startswith("RK-")); self.assertTrue(issue.startswith("LY-"))
 
-    def test_schema_five_and_six_upgrade_to_seven(self):
+    def test_schema_five_six_and_seven_upgrade_to_eight(self):
         new_tables=("biz_inbound_order_reversal","biz_inbound_order_detail","biz_inbound_order",
-                    "biz_issue_order_return","biz_issue_order_allocation","biz_issue_order_detail","biz_issue_order","sys_setting")
-        for old_version in (5,6):
+                    "biz_issue_order_return","biz_issue_order_allocation","biz_issue_order_detail","biz_issue_order",
+                    "biz_stocktake_item_line","sys_setting")
+        for old_version in (5,6,7):
             path=self.root / f"schema_{old_version}.db"; db=Database(path); db.initialize(); db.seed_reference_data()
             with db.transaction() as conn:
                 for table in new_tables: conn.execute(f"DROP TABLE IF EXISTS {table}")
                 conn.execute("UPDATE app_meta SET value=? WHERE key='schema_version'",(str(old_version),))
             db.initialize()
             health=db.health_check()
-            self.assertEqual(health["schema_version"],"7")
+            self.assertEqual(health["schema_version"],"8")
             self.assertEqual(health["integrity"],"ok")
             self.assertEqual(health["foreign_keys"],[])
 
