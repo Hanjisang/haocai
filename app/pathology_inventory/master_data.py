@@ -65,6 +65,8 @@ class ItemMasterWorkbook:
 
     @staticmethod
     def export(items, destination: Path) -> Path:
+        from .reports import _apply_report_style
+
         workbook = Workbook()
         sheet = workbook.active
         sheet.title = "耗材基础资料"
@@ -87,6 +89,7 @@ class ItemMasterWorkbook:
             sheet.column_dimensions[chr(64 + index)].width = width
         sheet.freeze_panes = "A2"
         sheet.auto_filter.ref = f"A1:K{max(sheet.max_row, 1)}"
+        _apply_report_style(workbook)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination = available_path(destination)
         workbook.save(destination)
