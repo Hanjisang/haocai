@@ -49,6 +49,13 @@ class ReportExporterTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp, ignore_errors=True)
 
+    def test_named_templates_are_present(self):
+        expected = {
+            "ledger_template.xlsx", "issue_register_template.xlsx",
+            "stocktake_template.xlsx", "discrepancy_template.xlsx",
+        }
+        self.assertTrue(expected.issubset({p.name for p in self.exporter.paths.templates.glob("*_template.xlsx")}))
+
     def test_ledger_export_uses_original_template_and_actual_balance(self):
         output = self.exporter.export_ledger(self.month, "王管理员")
         workbook = load_workbook(output, data_only=False)

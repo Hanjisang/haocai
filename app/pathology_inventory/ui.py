@@ -329,6 +329,7 @@ class InventoryApp(tk.Tk):
         metrics = self.service.issue_statistics(month)
         header = self._header(self.content, "领用发放", "系统按近效期优先、同效期先进先出的规则自动分配批次")
         self._primary_button(header, "导出本月领用表", lambda: self._export_report("issue"), side="right")
+        self._secondary_button(header, "领用退回", self._open_issue_return_dialog, side="right", padx=8)
         self._secondary_button(header, "查看库存", lambda: self.show_page("实时库存"), side="right")
         self._module_metrics([
             ("本月领用单", metrics["document_count"], "单", COLORS["accent"]),
@@ -400,6 +401,26 @@ class InventoryApp(tk.Tk):
         tk.Label(form, text="发放过账即扣减本机库存；已过期批次会自动排除，库存不足时禁止发放。",
                  bg="#F1F7FA", fg=COLORS["muted"], font=("Microsoft YaHei UI", 9),
                  padx=14, pady=10).grid(row=11, column=0, columnspan=2, sticky="ew", pady=(18, 0))
+
+    def _open_issue_return_dialog(self) -> None:
+        dialog = tk.Toplevel(self); dialog.title("领用退回"); dialog.geometry("520x300"); dialog.transient(self)
+        form = tk.Frame(dialog); form.pack(fill="both", expand=True, padx=18, pady=18)
+        fields = {}
+        for row, (label, key) in enumerate((("原领用单号", "document"), ("退回数量", "quantity"), ("退回原因", "reason"))):
+            tk.Label(form, text=label + "：").grid(row=row, column=0, sticky="e", padx=6, pady=8)
+            entry = tk.Entry(form, width=42); entry.grid(row=row, column=1, sticky="ew", pady=8); fields[key] = entry
+        def submit():
+            try:
+                with self.service.db.connect() as conn:
+                    allocation = conn.execute("""SELECT a.id FROM biz_issue_allocation a JOIN biz_issue i ON i.id=a.issue_id
+                        WHERE i.document_no=? ORDER BY a.id LIMIT 1""", (fields["document"].get().strip(),)).fetchone()
+                if not allocation: raise BusinessError("原领用单不存在或没有批次明细")
+                no = self.service.return_issue(document_no=fields["document"].get(), allocation_id=allocation[0],
+                                                quantity=fields["quantity"].get(), reason=fields["reason"].get())
+            except (BusinessError, ValueError) as exc:
+                messagebox.showerror("退回失败", str(exc), parent=dialog); return
+            dialog.destroy(); messagebox.showinfo("退回成功", f"已生成领用退回单：{no}", parent=self); self.show_page("领用发放")
+        self._primary_button(dialog, "确认退回", submit, side="right", padx=18, pady=12)
 
     def _inventory_page(self) -> None:
         metrics = self.service.inventory_statistics()

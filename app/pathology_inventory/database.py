@@ -16,12 +16,21 @@ class Database:
         self.path = path
 
     def connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.path, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = FULL")
         return conn
+
+    def health_check(self) -> dict[str, object]:
+        with self.connect() as conn:
+            return {
+                "integrity": conn.execute("PRAGMA integrity_check").fetchone()[0],
+                "foreign_keys": conn.execute("PRAGMA foreign_key_check").fetchall(),
+                "schema_version": conn.execute("SELECT value FROM app_meta WHERE key='schema_version'").fetchone()[0],
+            }
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -128,12 +137,33 @@ class Database:
                     status TEXT NOT NULL DEFAULT '已完成'
                 );
 
+                CREATE TABLE IF NOT EXISTS biz_inbound_reversal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    inbound_id INTEGER NOT NULL REFERENCES biz_inbound(id),
+                    reason TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    reversed_at TEXT NOT NULL,
+                    UNIQUE(inbound_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS biz_issue_allocation (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     issue_id INTEGER NOT NULL REFERENCES biz_issue(id),
                     batch_id INTEGER NOT NULL REFERENCES inv_batch(id),
                     location_id INTEGER NOT NULL REFERENCES md_location(id),
                     quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0)
+                );
+
+                CREATE TABLE IF NOT EXISTS biz_issue_return (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_no TEXT NOT NULL UNIQUE,
+                    issue_id INTEGER NOT NULL REFERENCES biz_issue(id),
+                    allocation_id INTEGER NOT NULL REFERENCES biz_issue_allocation(id),
+                    quantity_milli INTEGER NOT NULL CHECK(quantity_milli > 0),
+                    reason TEXT NOT NULL,
+                    operator TEXT NOT NULL,
+                    returned_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS inv_transaction (
@@ -216,6 +246,8 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_audit_time ON sys_audit_log(occurred_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_stocktake_month ON biz_stocktake(stocktake_month);
                 CREATE INDEX IF NOT EXISTS idx_discrepancy_month ON biz_discrepancy(discrepancy_month);
+                CREATE INDEX IF NOT EXISTS idx_inbound_reversal_inbound ON biz_inbound_reversal(inbound_id);
+                CREATE INDEX IF NOT EXISTS idx_issue_return_issue ON biz_issue_return(issue_id);
 
                 -- 业务流水与操作审计只能追加，防止应用内或误操作修改既有记录。
                 CREATE TRIGGER IF NOT EXISTS trg_transaction_no_update

@@ -51,3 +51,7 @@ class AppPaths:
         for folder in (paths.data, paths.backups, paths.exports, paths.logs):
             folder.mkdir(parents=True, exist_ok=True)
         return paths
+
+    def missing_templates(self, names: tuple[str, ...]) -> list[str]:
+        """Return missing bundled templates without touching the business database."""
+        return [name for name in names if not (self.templates / name).is_file()]

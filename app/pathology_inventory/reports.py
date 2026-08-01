@@ -15,10 +15,10 @@ from .service import BusinessError, InventoryService
 
 
 TEMPLATES = {
-    "ledger": "03 病理科耗材二级台账模板.xlsx",
-    "issue": "04 病理科耗材领用登记表.xlsx",
-    "stocktake": "05 病理科耗材月度盘点记录表.xlsx",
-    "discrepancy": "06 病理科耗材盘盈盘亏处理记录表.xlsx",
+    "ledger": "ledger_template.xlsx",
+    "issue": "issue_register_template.xlsx",
+    "stocktake": "stocktake_template.xlsx",
+    "discrepancy": "discrepancy_template.xlsx",
 }
 
 

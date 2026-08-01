@@ -391,6 +391,37 @@ class InventoryService:
                         f"入库 {format_milli(qty)}")
             return document_no
 
+    def reverse_inbound(self, *, document_no: str, reason: str,
+                        operator: str = "本机管理员") -> str:
+        """冲销整张入库单，保留原单据并生成反向库存流水。"""
+        reason = reason.strip()
+        if not reason:
+            raise BusinessError("入库冲销原因不能为空")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db.transaction() as conn:
+            inbound = conn.execute("SELECT * FROM biz_inbound WHERE document_no=?", (document_no.strip(),)).fetchone()
+            if not inbound:
+                raise BusinessError("入库单不存在")
+            if conn.execute("SELECT 1 FROM biz_inbound_reversal WHERE inbound_id=?", (inbound["id"],)).fetchone():
+                raise BusinessError("该入库单已经冲销，不能重复冲销")
+            balance = conn.execute("SELECT id,quantity_milli FROM inv_balance WHERE batch_id=? AND location_id=?",
+                                   (inbound["batch_id"], inbound["location_id"])).fetchone()
+            if not balance or balance["quantity_milli"] < inbound["quantity_milli"]:
+                raise BusinessError("当前批次库存不足，不能完整冲销该入库单")
+            conn.execute("UPDATE inv_balance SET quantity_milli=?,version=version+1 WHERE id=?",
+                         (balance["quantity_milli"] - inbound["quantity_milli"], balance["id"]))
+            reversal_no = self._next_document_no(conn, "RKCX", "biz_inbound_reversal", now)
+            reversal_id = conn.execute("""INSERT INTO biz_inbound_reversal(document_no,inbound_id,reason,operator,reversed_at)
+                VALUES(?,?,?,?,?)""", (reversal_no, inbound["id"], reason, operator.strip() or "本机管理员", now)).lastrowid
+            conn.execute("""INSERT INTO inv_transaction(transaction_type,batch_id,location_id,quantity_milli,before_milli,after_milli,
+                document_type,document_id,document_no,operator,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                ("入库冲销", inbound["batch_id"], inbound["location_id"], -inbound["quantity_milli"], balance["quantity_milli"],
+                 balance["quantity_milli"] - inbound["quantity_milli"], "入库冲销单", reversal_id, reversal_no,
+                 operator.strip() or "本机管理员", now))
+            self._audit(conn, operator, "入库冲销", "入库单", inbound["id"], document_no,
+                        f"冲销单 {reversal_no}：{reason}")
+            return reversal_no
+
     def post_issue(self, *, item_id: int, quantity: str, recipient: str, position: str,
                    purpose: str, operator: str = "本机管理员", signature: str = "",
                    note: str = "", posted_at: str = "") -> tuple[str, list[dict]]:
@@ -461,6 +492,48 @@ class InventoryService:
                         json.dumps({"领用人": recipient, "数量": format_milli(qty)}, ensure_ascii=False))
             return document_no, allocations
 
+    def return_issue(self, *, document_no: str, quantity: str, reason: str,
+                     operator: str = "本机管理员", allocation_id: int | None = None) -> str:
+        """退回领用批次，退回数量不得超过原分配数量减已退回数量。"""
+        reason = reason.strip()
+        if not reason:
+            raise BusinessError("领用退回原因不能为空")
+        qty = to_milli(quantity)
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db.transaction() as conn:
+            issue = conn.execute("SELECT * FROM biz_issue WHERE document_no=?", (document_no.strip(),)).fetchone()
+            if not issue:
+                raise BusinessError("领用单不存在")
+            sql = """SELECT a.*, b.item_id, bal.id balance_id, bal.quantity_milli AS balance_milli, l.name location_name
+                     FROM biz_issue_allocation a JOIN inv_batch b ON b.id=a.batch_id
+                     JOIN inv_balance bal ON bal.batch_id=a.batch_id AND bal.location_id=a.location_id
+                     
+                     
+                     JOIN md_location l ON l.id=a.location_id WHERE a.issue_id=?"""
+            params = [issue["id"]]
+            if allocation_id is not None:
+                sql += " AND a.id=?"; params.append(allocation_id)
+            allocations = conn.execute(sql, params).fetchall()
+            if not allocations:
+                raise BusinessError("该领用单没有可退回的批次明细")
+            allocation = allocations[0]
+            returned = conn.execute("SELECT COALESCE(SUM(quantity_milli),0) FROM biz_issue_return WHERE allocation_id=?", (allocation["id"],)).fetchone()[0]
+            remaining = allocation["quantity_milli"] - returned
+            if qty > remaining:
+                raise BusinessError(f"退回数量不能超过可退回数量 {format_milli(remaining)}")
+            reversal_no = self._next_document_no(conn, "LYTH", "biz_issue_return", now)
+            return_id = conn.execute("""INSERT INTO biz_issue_return(document_no,issue_id,allocation_id,quantity_milli,reason,operator,returned_at)
+                VALUES(?,?,?,?,?,?,?)""", (reversal_no,issue["id"],allocation["id"],qty,reason,operator.strip() or "本机管理员",now)).lastrowid
+            # 当前余额可能包含同批次的其他业务，流水记录真实余额。
+            before = allocation["balance_milli"]
+            after = before + qty
+            conn.execute("UPDATE inv_balance SET quantity_milli=?,version=version+1 WHERE id=?", (before + qty, allocation["balance_id"]))
+            conn.execute("""INSERT INTO inv_transaction(transaction_type,batch_id,location_id,quantity_milli,before_milli,after_milli,
+                document_type,document_id,document_no,operator,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                ("领用退回",allocation["batch_id"],allocation["location_id"],qty,before,after,"领用退回单",return_id,reversal_no,operator,now))
+            self._audit(conn, operator, "领用退回", "领用单", issue["id"], issue["document_no"], f"退回单 {reversal_no}：{reason}")
+            return reversal_no
+
     def inventory(self, keyword: str = "") -> list[sqlite3.Row]:
         like = f"%{keyword.strip()}%"
         with self.db.connect() as conn:
@@ -503,12 +576,10 @@ class InventoryService:
         """返回全部库存流水，供审计和 Excel 导出使用。"""
         return self.transactions(1_000_000)
 
-    def record_stocktake(self, *, month: str, lines: list[dict], operator: str = "本机管理员",
-                         stocktake_date: str = "") -> str:
-        """保存盘点快照；差异必须填写原因，并以盘盈/盘亏流水调整库存。"""
+    def create_stocktake(self, *, month: str, operator: str = "本机管理员",
+                         stocktake_date: str = "") -> tuple[int, str]:
+        """创建盘点快照，只保存账面数量，不修改库存。"""
         month = self.validate_month(month)
-        if not lines:
-            raise BusinessError("盘点明细不能为空")
         now = stocktake_date.strip() or datetime.now().isoformat(timespec="seconds")
         with self.db.transaction() as conn:
             no = self._next_document_no(conn, "PD", "biz_stocktake", now)
@@ -516,35 +587,83 @@ class InventoryService:
                 "INSERT INTO biz_stocktake(document_no, stocktake_month, stocktake_date, operator, created_at) VALUES(?,?,?,?,?)",
                 (no, month, now[:10], operator.strip() or "本机管理员", now),
             ).lastrowid
+            candidates = conn.execute(
+                """SELECT b.id batch_id, l.id location_id, bal.quantity_milli
+                   FROM inv_balance bal JOIN inv_batch b ON b.id=bal.batch_id
+                   JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=bal.location_id
+                   WHERE i.active=1 AND l.active=1 ORDER BY i.code, b.expiry_date, l.code"""
+            ).fetchall()
+            if not candidates:
+                raise BusinessError("当前没有可盘点的库存批次")
+            conn.executemany(
+                "INSERT INTO biz_stocktake_line(stocktake_id,batch_id,location_id,book_milli,status) VALUES(?,?,?,?,?)",
+                [(stocktake_id, row["batch_id"], row["location_id"], row["quantity_milli"], "待盘点") for row in candidates],
+            )
+            self._audit(conn, operator, "创建盘点", "盘点单", stocktake_id, no, f"{month} 快照 {len(candidates)} 条")
+            return stocktake_id, no
+
+    def update_stocktake_line(self, *, line_id: int, actual: str, reason: str = "") -> None:
+        """录入盘点实盘数；此操作只改盘点草稿，不改库存。"""
+        actual_milli = to_milli(actual)
+        with self.db.transaction() as conn:
+            row = conn.execute("""SELECT line.id, line.book_milli, st.status
+                FROM biz_stocktake_line line JOIN biz_stocktake st ON st.id=line.stocktake_id WHERE line.id=?""", (line_id,)).fetchone()
+            if not row or row["status"] != "盘点中":
+                raise BusinessError("盘点明细不存在或已确认，不能修改")
+            difference = actual_milli - row["book_milli"]
+            if difference and not reason.strip():
+                raise BusinessError("存在盘点差异时必须填写差异原因")
+            dtype = "盘盈" if difference > 0 else "盘亏" if difference < 0 else "无差异"
+            conn.execute("""UPDATE biz_stocktake_line SET actual_milli=?,difference_milli=?,difference_type=?,reason=?,status='已盘点'
+                WHERE id=?""", (actual_milli, difference, dtype, reason.strip(), line_id))
+
+    def confirm_stocktake(self, *, stocktake_id: int, operator: str = "本机管理员") -> str:
+        """确认盘点并一次性调整库存；确认后盘点单不可再次修改。"""
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db.transaction() as conn:
+            stocktake = conn.execute("SELECT * FROM biz_stocktake WHERE id=?", (stocktake_id,)).fetchone()
+            if not stocktake or stocktake["status"] != "盘点中":
+                raise BusinessError("盘点单不存在、已完成或已取消")
+            lines = conn.execute("SELECT * FROM biz_stocktake_line WHERE stocktake_id=?", (stocktake_id,)).fetchall()
+            if not lines or any(row["actual_milli"] is None for row in lines):
+                raise BusinessError("所有盘点明细都填写实盘数量后才能确认")
             for line in lines:
-                batch_id, location_id = int(line["batch_id"]), int(line["location_id"])
-                actual = to_milli(line["actual"])
-                row = conn.execute("""SELECT b.item_id, bal.quantity_milli, i.name
-                    FROM inv_balance bal JOIN inv_batch b ON b.id=bal.batch_id JOIN md_item i ON i.id=b.item_id
-                    WHERE bal.batch_id=? AND bal.location_id=?""", (batch_id, location_id)).fetchone()
-                if not row:
-                    raise BusinessError("盘点批次或库位不存在")
-                book = row["quantity_milli"]
-                diff = actual - book
-                reason = str(line.get("reason", "")).strip()
-                if diff and not reason:
-                    raise BusinessError(f"耗材“{row['name']}”存在差异，必须填写原因")
-                dtype = "盘盈" if diff > 0 else "盘亏" if diff < 0 else "无差异"
-                conn.execute("""INSERT INTO biz_stocktake_line(stocktake_id,batch_id,location_id,book_milli,actual_milli,
-                    difference_milli,difference_type,reason,status) VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (stocktake_id, batch_id, location_id, book, actual, diff, dtype, reason, "已盘点"))
-                if diff:
-                    balance = conn.execute("SELECT id FROM inv_balance WHERE batch_id=? AND location_id=?", (batch_id, location_id)).fetchone()
-                    conn.execute("UPDATE inv_balance SET quantity_milli=?, version=version+1 WHERE id=?", (actual, balance["id"]))
-                    dno = self._next_document_no(conn, "CY" if diff > 0 else "CK", "biz_discrepancy", now)
-                    did = conn.execute("""INSERT INTO biz_discrepancy(document_no,discrepancy_month,discovered_at,item_id,batch_id,location_id,
-                        book_milli,actual_milli,difference_milli,difference_type,reason,operator,status,created_at)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (dno,month,now,row["item_id"],batch_id,location_id,book,actual,diff,dtype,reason,operator,"已调整",now)).lastrowid
-                    conn.execute("""INSERT INTO inv_transaction(transaction_type,batch_id,location_id,quantity_milli,before_milli,after_milli,
-                        document_type,document_id,document_no,operator,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                        (dtype,batch_id,location_id,diff,book,actual,"盘点调整",did,dno,operator,now))
-            self._audit(conn, operator, "完成盘点", "盘点单", stocktake_id, no, f"{month} 盘点 {len(lines)} 条")
-            return no
+                difference = line["difference_milli"] or 0
+                if difference and not line["reason"].strip():
+                    raise BusinessError("存在差异的明细必须填写差异原因")
+                if not difference:
+                    continue
+                balance = conn.execute("SELECT id,quantity_milli FROM inv_balance WHERE batch_id=? AND location_id=?",
+                                       (line["batch_id"], line["location_id"])).fetchone()
+                if not balance or balance["quantity_milli"] != line["book_milli"]:
+                    raise BusinessError("盘点期间库存已变化，请重新创建盘点单")
+                actual = line["actual_milli"]
+                conn.execute("UPDATE inv_balance SET quantity_milli=?,version=version+1 WHERE id=?", (actual, balance["id"]))
+                dtype = line["difference_type"]
+                dno = self._next_document_no(conn, "CY" if difference > 0 else "CK", "biz_discrepancy", now)
+                item_id = conn.execute("SELECT item_id FROM inv_batch WHERE id=?", (line["batch_id"],)).fetchone()[0]
+                did = conn.execute("""INSERT INTO biz_discrepancy(document_no,discrepancy_month,discovered_at,item_id,batch_id,location_id,
+                    book_milli,actual_milli,difference_milli,difference_type,reason,operator,status,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (stocktake["stocktake_month"],stocktake["stocktake_month"],now,item_id,line["batch_id"],line["location_id"],line["book_milli"],actual,difference,dtype,line["reason"],operator,"已调整",now)).lastrowid
+                conn.execute("""INSERT INTO inv_transaction(transaction_type,batch_id,location_id,quantity_milli,before_milli,after_milli,
+                    document_type,document_id,document_no,operator,occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (dtype,line["batch_id"],line["location_id"],difference,line["book_milli"],actual,"盘点调整",did,dno,operator,now))
+            conn.execute("UPDATE biz_stocktake SET status='已完成' WHERE id=?", (stocktake_id,))
+            self._audit(conn, operator, "确认盘点", "盘点单", stocktake_id, stocktake["document_no"], "确认后调整库存")
+            return stocktake["document_no"]
+
+    def record_stocktake(self, *, month: str, lines: list[dict], operator: str = "本机管理员",
+                         stocktake_date: str = "") -> str:
+        """兼容旧调用：创建盘点、录入明细并确认。"""
+        if not lines:
+            raise BusinessError("盘点明细不能为空")
+        stocktake_id, document_no = self.create_stocktake(month=month, operator=operator, stocktake_date=stocktake_date)
+        with self.db.connect() as conn:
+            line_ids = [row["id"] for row in conn.execute("SELECT id FROM biz_stocktake_line WHERE stocktake_id=? ORDER BY id", (stocktake_id,)).fetchall()]
+        for line_id, line in zip(line_ids, lines):
+            self.update_stocktake_line(line_id=line_id, actual=line["actual"], reason=line.get("reason", ""))
+        self.confirm_stocktake(stocktake_id=stocktake_id, operator=operator)
+        return document_no
 
     def audits(self, limit: int = 200) -> list[sqlite3.Row]:
         with self.db.connect() as conn:

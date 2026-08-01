@@ -30,6 +30,58 @@ class InventoryServiceTests(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.temp, ignore_errors=True)
 
+    def test_database_health_check_passes_after_initialization(self):
+        health = self.db.health_check()
+        self.assertEqual(health["integrity"], "ok")
+        self.assertEqual(health["foreign_keys"], [])
+        self.assertEqual(health["schema_version"], "5")
+
+    def test_stocktake_does_not_change_inventory_until_confirmation(self):
+        self.inbound("ST-B01", 365, "10")
+        stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        line = self.db.connect().execute("SELECT id FROM biz_stocktake_line WHERE stocktake_id=?", (stocktake_id,)).fetchone()
+        before = self.service.inventory()[0]["quantity_milli"]
+        self.service.update_stocktake_line(line_id=line["id"], actual="12", reason="盘点发现")
+        self.assertEqual(self.service.inventory()[0]["quantity_milli"], before)
+        self.service.confirm_stocktake(stocktake_id=stocktake_id)
+        self.assertEqual(self.service.inventory()[0]["quantity_milli"], 12000)
+
+    def test_stocktake_requires_reason_and_all_lines_before_confirmation(self):
+        self.inbound("ST-B02", 365, "10")
+        stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        line = self.db.connect().execute("SELECT id FROM biz_stocktake_line WHERE stocktake_id=?", (stocktake_id,)).fetchone()
+        with self.assertRaises(BusinessError):
+            self.service.update_stocktake_line(line_id=line["id"], actual="9")
+        with self.assertRaises(BusinessError):
+            self.service.confirm_stocktake(stocktake_id=stocktake_id)
+
+    def test_inbound_reversal_creates_reverse_flow_and_preserves_original(self):
+        document = self.inbound("REV-B01", 365, "10")
+        reversal = self.service.reverse_inbound(document_no=document, reason="录入批号错误")
+        self.assertTrue(reversal.startswith("RKCX-"))
+        self.assertEqual(self.service.inventory(), [])
+        transactions = self.service.transactions()
+        self.assertEqual(transactions[0]["transaction_type"], "入库冲销")
+        with self.assertRaises(BusinessError):
+            self.service.reverse_inbound(document_no=document, reason="重复冲销")
+
+    def test_inbound_reversal_rejects_insufficient_current_stock(self):
+        document = self.inbound("REV-B02", 365, "10")
+        self.service.post_issue(item_id=self.item["id"], quantity="3", recipient="张技师",
+                                position="技师", purpose="测试", operator="管理员")
+        with self.assertRaises(BusinessError):
+            self.service.reverse_inbound(document_no=document, reason="库存不足")
+
+    def test_issue_return_restores_stock_and_rejects_over_return(self):
+        self.inbound("RET-B01", 365, "10")
+        document, allocations = self.service.post_issue(item_id=self.item["id"], quantity="4", recipient="张技师",
+                                                        position="技师", purpose="退回测试", operator="管理员")
+        allocation_id = self.db.connect().execute("SELECT id FROM biz_issue_allocation ORDER BY id DESC LIMIT 1").fetchone()[0]
+        returned = self.service.return_issue(document_no=document, allocation_id=allocation_id, quantity="2", reason="未使用")
+        self.assertTrue(returned.startswith("LYTH-"))
+        with self.assertRaises(BusinessError):
+            self.service.return_issue(document_no=document, allocation_id=allocation_id, quantity="3", reason="超量")
+
     def inbound(self, batch: str, days: int, quantity: str):
         return self.service.post_inbound(
             item_id=self.item["id"], location_id=self.location["id"], batch_no=batch,
