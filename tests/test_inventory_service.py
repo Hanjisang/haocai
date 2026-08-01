@@ -95,6 +95,20 @@ class InventoryServiceTests(unittest.TestCase):
         self.assertEqual(len(self.service.stocktake_lines(stocktake_id)), 125)
         self.assertEqual(self.service.list_stocktakes(date.today().strftime("%Y-%m"))[0]["line_count"], 125)
 
+    def test_stocktake_includes_disabled_item_with_existing_balance(self):
+        self.inbound("ST-DISABLED", 365, "1")
+        self.service.post_issue(
+            item_id=self.item["id"], quantity="1", recipient="盘点测试",
+            position="测试", purpose="清零", operator="管理员",
+        )
+        with self.db.transaction() as conn:
+            conn.execute("UPDATE md_item SET active=0 WHERE id=?", (self.item["id"],))
+        stocktake_id, _ = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+        lines = self.service.stocktake_lines(stocktake_id)
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["item_code"], self.item["code"])
+        self.assertEqual(lines[0]["book_milli"], 0)
+
     def test_inbound_reversal_creates_reverse_flow_and_preserves_original(self):
         document = self.inbound("REV-B01", 365, "10")
         reversal = self.service.reverse_inbound(document_no=document, reason="录入批号错误")

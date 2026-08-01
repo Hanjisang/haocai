@@ -623,7 +623,7 @@ class InventoryService:
         return rows
 
     def stocktake_candidates(self) -> list[sqlite3.Row]:
-        """盘点候选必须包含已有库存余额记录，即使余额为零也可录入。"""
+        """返回全部库存余额；停用耗材和零库存批次也必须参与实物盘点。"""
         with self.db.connect() as conn:
             return conn.execute(
                 """SELECT i.id item_id, b.id batch_id, l.id location_id, i.code, i.name,
@@ -631,7 +631,6 @@ class InventoryService:
                           l.name location_name, bal.quantity_milli
                    FROM inv_balance bal JOIN inv_batch b ON b.id=bal.batch_id
                    JOIN md_item i ON i.id=b.item_id JOIN md_location l ON l.id=bal.location_id
-                   WHERE i.active=1 AND l.active=1
                    ORDER BY i.code, b.expiry_date, l.code"""
             ).fetchall()
 
@@ -683,7 +682,9 @@ class InventoryService:
                 "INSERT INTO biz_stocktake(document_no, stocktake_month, stocktake_date, operator, status, created_at) VALUES(?,?,?,?,?,?)",
                 (no, month, now[:10], operator.strip() or "本机管理员", "草稿", now),
             ).lastrowid
-            clauses = ["i.active=1", "l.active=1"]
+            # 盘点核对的是已经形成的库存账。耗材或库位停用后，其历史库存余额
+            # 仍必须纳入盘点，否则会造成账面批次被静默遗漏。
+            clauses = ["1=1"]
             params: list[object] = []
             if location_id is not None:
                 clauses.append("l.id=?"); params.append(location_id)
