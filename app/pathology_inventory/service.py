@@ -617,6 +617,14 @@ class InventoryService:
             conn.execute("""UPDATE biz_stocktake_line SET actual_milli=?,difference_milli=?,difference_type=?,reason=?,status='已盘点'
                 WHERE id=?""", (actual_milli, difference, dtype, reason.strip(), line_id))
 
+    def cancel_stocktake(self, *, stocktake_id: int, operator: str = "本机管理员") -> None:
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT document_no,status FROM biz_stocktake WHERE id=?", (stocktake_id,)).fetchone()
+            if not row or row["status"] != "盘点中":
+                raise BusinessError("盘点单不存在或已完成")
+            conn.execute("UPDATE biz_stocktake SET status='已取消' WHERE id=?", (stocktake_id,))
+            self._audit(conn, operator, "取消盘点", "盘点单", stocktake_id, row["document_no"], "取消盘点草稿")
+
     def confirm_stocktake(self, *, stocktake_id: int, operator: str = "本机管理员") -> str:
         """确认盘点并一次性调整库存；确认后盘点单不可再次修改。"""
         now = datetime.now().isoformat(timespec="seconds")

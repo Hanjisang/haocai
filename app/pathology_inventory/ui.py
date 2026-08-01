@@ -496,26 +496,35 @@ class InventoryApp(tk.Tk):
         dialog.title("开始盘存")
         dialog.geometry("1100x650")
         dialog.transient(self)
+        try:
+            stocktake_id, document_no = self.service.create_stocktake(month=date.today().strftime("%Y-%m"))
+            with self.service.db.connect() as conn:
+                line_ids = [row["id"] for row in conn.execute(
+                    "SELECT id FROM biz_stocktake_line WHERE stocktake_id=? ORDER BY id", (stocktake_id,)
+                ).fetchall()]
+        except BusinessError as exc:
+            dialog.destroy(); messagebox.showerror("无法创建盘点单", str(exc), parent=self); return
+        dialog.protocol("WM_DELETE_WINDOW", lambda: (self.service.cancel_stocktake(stocktake_id=stocktake_id), dialog.destroy()))
         top = tk.Frame(dialog); top.pack(fill="x", padx=12, pady=10)
         tk.Label(top, text=f"共读取 {len(rows)} 个库存批次。请填写实盘数量；有盘盈或盘亏时必须填写原因。", anchor="w").pack(side="left")
         body = tk.Frame(dialog); body.pack(fill="both", expand=True, padx=12)
         headers = ["耗材", "批号", "库位", "账面数量", "实盘数量", "差异原因"]
         for col, title in enumerate(headers): tk.Label(body, text=title, width=(24, 16, 16, 12, 12, 34), anchor="w").grid(row=0, column=col, padx=4, pady=4)
         editors = []
-        for index, row in enumerate(rows, start=1):
+        for index, (row, line_id) in enumerate(zip(rows, line_ids), start=1):
             tk.Label(body, text=row["name"], width=24, anchor="w").grid(row=index, column=0, padx=4, pady=2)
             tk.Label(body, text=row["batch_no"], width=16, anchor="w").grid(row=index, column=1, padx=4, pady=2)
             tk.Label(body, text=row["location_name"], width=16, anchor="w").grid(row=index, column=2, padx=4, pady=2)
             tk.Label(body, text=format_milli(row["quantity_milli"]), width=12, anchor="e").grid(row=index, column=3, padx=4, pady=2)
             actual = tk.Entry(body, width=12); actual.insert(0, format_milli(row["quantity_milli"])); actual.grid(row=index, column=4, padx=4, pady=2)
             reason = tk.Entry(body, width=34); reason.grid(row=index, column=5, padx=4, pady=2)
-            editors.append((row, actual, reason))
+            editors.append((line_id, actual, reason))
         def save():
             lines = []
             try:
-                for row, actual, reason in editors:
-                    lines.append({"batch_id": row["batch_id"], "location_id": row["location_id"], "actual": actual.get(), "reason": reason.get()})
-                document = self.service.record_stocktake(month=date.today().strftime("%Y-%m"), lines=lines)
+                for line_id, actual, reason in editors:
+                    self.service.update_stocktake_line(line_id=line_id, actual=actual.get(), reason=reason.get())
+                document = self.service.confirm_stocktake(stocktake_id=stocktake_id)
             except (BusinessError, ValueError) as exc:
                 messagebox.showerror("盘存失败", str(exc), parent=dialog); return
             dialog.destroy(); messagebox.showinfo("盘存完成", f"盘存单 {document} 已保存，差异已生成库存流水。", parent=self); self.show_page("盘点差异")
